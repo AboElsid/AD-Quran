@@ -22,6 +22,13 @@ fn main() {
                     if std::fs::write(&ico_path, &ico).is_ok() {
                         let mut res = winres::WindowsResource::new();
                         res.set_icon(ico_path.to_str().unwrap());
+                        res.set("ProductName", "AD Quran");
+                        res.set("FileDescription", "AD Quran - Native Quran & Islamic Podcasts Player");
+                        res.set("CompanyName", "DR.AD (AD Studio) - AboElsid");
+                        res.set("LegalCopyright", "Copyright (C) 2026 DR.AD (AD Studio) - AboElsid | discord.gg/QJC8KWZ6F6");
+                        res.set("OriginalFilename", "AD-Quran.exe");
+                        res.set("InternalName", "AD-Quran");
+                        res.set("Comments", "https://github.com/AboElsid/AD-Quran");
                         let _ = res.compile();
                     }
                 }

@@ -462,6 +462,7 @@ enum View {
     Liked,
     Azkar,
     Settings,
+    Privacy,
     Search,
 }
 
@@ -702,6 +703,7 @@ impl AdQuranApp {
             View::Podcast(i) => format!("pod{i}"),
             View::Liked => "liked".into(),
             View::Settings => "settings".into(),
+            View::Privacy => "privacy".into(),
             View::Search => "search".into(),
             View::Azkar => "azkar".into(),
         }
@@ -1071,6 +1073,7 @@ impl eframe::App for AdQuranApp {
                         View::Liked => self.ui_liked(ui),
                         View::Azkar => self.ui_azkar(ui),
                         View::Settings => self.ui_settings(ui),
+                        View::Privacy => self.ui_privacy(ui),
                         View::Search => self.ui_search(ui),
                     }
                     ui.add_space(36.0);
@@ -1145,6 +1148,7 @@ impl AdQuranApp {
                     ("الرئيسية", View::Home, matches!(self.view, View::Home)),
                     ("القراء", View::Reciters, matches!(self.view, View::Reciters | View::Reciter(_))),
                     ("الإعدادات", View::Settings, matches!(self.view, View::Settings)),
+                    ("الخصوصية والأمان", View::Privacy, matches!(self.view, View::Privacy)),
                 ] {
                     let (resp, left) = nav_item(ui, right, cy, label, active);
                     if resp.clicked() {
@@ -1735,6 +1739,105 @@ impl AdQuranApp {
         let (resp, _) = pill_abs(ui, rect.left() + 170.0, rect.center().y, "مسح الكاش", false, false);
         if resp.clicked() {
             self.images.clear_cache();
+        }
+    }
+
+    fn ui_privacy(&mut self, ui: &mut egui::Ui) {
+        self.title_row(ui, "الخصوصية والأمان", "شفافية كاملة حول كيفية عمل AD Quran وحماية بياناتك");
+
+        let cards: &[(&str, &str)] = &[
+            (
+                "لا يوجد تتبع أو جمع بيانات (Zero Telemetry)",
+                "التطبيق لا يجمع أي بيانات شخصية، ولا يتتبع نشاطك، ولا يرسل أي تحليلات أو إحصائيات لأي طرف ثالث.",
+            ),
+            (
+                "مفتوح المصدر 100% وآمن",
+                "مبني بالكامل بلغة Rust الأصلية بدون إعلانات أو متصفح خفي، والكود المصدري متاح بالكامل للمراجعة العامة على GitHub.",
+            ),
+            (
+                "الاتصالات الشبكية الموثوقة (HTTPS فقط)",
+                "يتصل التطبيق فقط بـ mp3quran.net (التلاوات)، archive.org و anchor.fm (البودكاست)، wikimedia.org (الصور)، و GitHub (التحديثات).",
+            ),
+            (
+                "التحديثات التلقائية بشفافية تامة",
+                "يتحقق التطبيق من صفحة Releases الرسمية على GitHub فقط. لا يتم تحميل أو تثبيت أي تحديث إلا بعد ضغطك على زر «تحديث الآن»، ويمكنك دائماً التحميل يدوياً من GitHub.",
+            ),
+            (
+                "التخزين المحلي على جهازك فقط",
+                "تُحفظ إعداداتك والسور المفضلة والكاش الصوتي محلياً داخل مجلد التطبيق على جهازك، ويمكنك حذفها في أي وقت.",
+            ),
+            (
+                "تكامل اختياري مع Discord",
+                "ميزة عرض السورة الحالية على Discord اختيارية بالكامل ويمكنك إيقافها أو تشغيلها في أي وقت من الإعدادات.",
+            ),
+            (
+                "الترخيص وحقوق الاستخدام",
+                "AD Quran تطبيق مجاني ومفتوح المصدر مخصص للاستماع للقرآن الكريم والبودكاست الإسلامي بدون أي أغراض تجارية.",
+            ),
+        ];
+
+        for (title, desc) in cards {
+            let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 84.0), Sense::hover());
+            let p = ui.painter().clone();
+            p.rect_filled(rect, 18.0, CARD);
+            p.rect_stroke(rect, 18.0, Stroke::new(1.0_f32, Color32::from_white_alpha(12)));
+            p.rect_filled(
+                Rect::from_min_size(pos2(rect.right() - 5.0, rect.top() + 18.0), vec2(3.0, rect.height() - 36.0)),
+                2.0,
+                GOLD,
+            );
+            txt(&p, pos2(rect.right() - 22.0, rect.center().y - 13.0), Align2::RIGHT_CENTER, title, 16.0, TEXT, rect.width() - 44.0);
+            txt(&p, pos2(rect.right() - 22.0, rect.center().y + 14.0), Align2::RIGHT_CENTER, desc, 13.0, MUTED, rect.width() - 44.0);
+            ui.add_space(10.0);
+        }
+
+        ui.add_space(8.0);
+
+        // Developer & Contact card
+        let (drect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 156.0), Sense::hover());
+        let dp = ui.painter().clone();
+        dp.rect_filled(drect, 20.0, CARD);
+        dp.rect_stroke(drect, 20.0, Stroke::new(1.0_f32, GOLD.gamma_multiply(0.35)));
+        txt(
+            &dp,
+            pos2(drect.right() - 24.0, drect.top() + 28.0),
+            Align2::RIGHT_CENTER,
+            "عن المطور والتواصل",
+            17.5,
+            GOLD_HI,
+            drect.width() - 48.0,
+        );
+        txt(
+            &dp,
+            pos2(drect.right() - 24.0, drect.top() + 56.0),
+            Align2::RIGHT_CENTER,
+            &format!("تطوير: DR.AD (AD Studio) - AboElsid  ·  الإصدار v{}", env!("CARGO_PKG_VERSION")),
+            14.0,
+            TEXT,
+            drect.width() - 48.0,
+        );
+        txt(
+            &dp,
+            pos2(drect.right() - 24.0, drect.top() + 82.0),
+            Align2::RIGHT_CENTER,
+            "سيرفر ديسكورد للدعم والتواصل: discord.gg/QJC8KWZ6F6  ·  github.com/AboElsid/AD-Quran",
+            12.5,
+            MUTED,
+            drect.width() - 48.0,
+        );
+
+        let cy = drect.bottom() - 32.0;
+        let mut bx = drect.right() - 24.0;
+        for (lbl, url, filled) in [
+            ("سيرفر ديسكورد", "https://discord.gg/QJC8KWZ6F6", true),
+            ("صفحة GitHub", "https://github.com/AboElsid/AD-Quran", false),
+            ("إبلاغ عن مشكلة", "https://github.com/AboElsid/AD-Quran/issues", false),
+        ] {
+            let (btn, left) = pill_abs(ui, bx, cy, lbl, filled, false);
+            if btn.clicked() {
+                ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+            }
+            bx = left - 12.0;
         }
     }
 
