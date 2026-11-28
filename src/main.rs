@@ -76,8 +76,26 @@ fn txt(p: &Painter, pos: Pos2, al: Align2, s: &str, size: f32, col: Color32, max
     rect
 }
 
-/// Wraps text into lines that fit within `max_w` (shaping Arabic per line for clean RTL wrapping).
+thread_local! {
+    static WRAP_CACHE: RefCell<HashMap<(u64, u32, u32, bool), Vec<String>>> = RefCell::new(HashMap::new());
+}
+
+fn hash_str_fast(s: &str) -> u64 {
+    let mut h: u64 = 14695981039346656037;
+    for b in s.as_bytes() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(1099511628211);
+    }
+    h
+}
+
+/// Wraps text into lines that fit within `max_w` (cached per width bucket so 60 FPS scrolling has zero lag).
 fn wrap_lines(p: &Painter, text: &str, size: f32, max_w: f32, shape_ar: bool) -> Vec<String> {
+    let w_bucket = ((max_w / 16.0).round() as u32) * 16;
+    let key = (hash_str_fast(text), w_bucket, (size * 10.0) as u32, shape_ar);
+    if let Some(cached) = WRAP_CACHE.with(|c| c.borrow().get(&key).cloned()) {
+        return cached;
+    }
     let font = FontId::proportional(size);
     let mut lines = Vec::new();
     let mut cur = String::new();
@@ -99,6 +117,13 @@ fn wrap_lines(p: &Painter, text: &str, size: f32, max_w: f32, shape_ar: bool) ->
     if !cur.is_empty() {
         lines.push(cur);
     }
+    WRAP_CACHE.with(|c| {
+        let mut m = c.borrow_mut();
+        if m.len() > 2500 {
+            m.clear();
+        }
+        m.insert(key, lines.clone());
+    });
     lines
 }
 
@@ -2156,6 +2181,7 @@ impl AdQuranApp {
         }
 
         let elapsed_ms = (self.audio.elapsed_f32() * 1000.0) as u64;
+        let total_ms = self.audio.total_secs() * 1000;
         let active_ayah = if has_sync {
             timings
                 .as_ref()
@@ -2166,8 +2192,23 @@ impl AdQuranApp {
                         .map(|t| t.ayah)
                 })
                 .unwrap_or(1)
+        } else if total_ms > 0 {
+            // Length-weighted proportional sync fallback for reciters without mp3quran timing
+            let frac = (elapsed_ms as f64 / total_ms as f64).clamp(0.0, 0.9999);
+            let total_chars: usize = list.iter().map(|a| a.text.chars().count().max(1)).sum();
+            let target = (frac * total_chars as f64) as usize;
+            let mut acc = 0usize;
+            let mut found = list.last().map(|a| a.number).unwrap_or(1);
+            for a in &list {
+                acc += a.text.chars().count().max(1);
+                if acc >= target {
+                    found = a.number;
+                    break;
+                }
+            }
+            found
         } else {
-            0
+            1
         };
 
         let scroll_now = active_ayah > 0 && active_ayah != self.last_active_ayah;
@@ -2228,13 +2269,14 @@ impl AdQuranApp {
             }
 
             if ui.is_rect_visible(full_row) {
-                let base_col = if is_active {
-                    Color32::WHITE
-                } else if is_past {
-                    Color32::from_rgba_unmultiplied(255, 255, 255, 135)
+                // Smooth 280ms transition: 100% pure white for active Ayah, calm ~36–42% for surrounding Ayahs
+                let act_t = ui.ctx().animate_bool_with_time(Id::new(("ayah_act", num, item.number)), is_active, 0.28);
+                let dim_col = if is_past {
+                    Color32::from_rgba_unmultiplied(245, 226, 232, 102) // ~40% opacity
                 } else {
-                    Color32::from_rgba_unmultiplied(245, 215, 224, 98)
+                    Color32::from_rgba_unmultiplied(238, 212, 222, 86)  // ~34% opacity
                 };
+                let base_col = mix(dim_col, Color32::WHITE, act_t);
                 let acol = mix(base_col, Color32::WHITE, t * 0.85);
                 let key = format!("a_{}_{}", num, item.number);
                 if let Some((tid, msz)) = self.mushaf.render_block(ctx, &key, &item.text, ayah_size, col_w, false) {

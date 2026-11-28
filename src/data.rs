@@ -415,9 +415,14 @@ pub fn import_backup() -> Result<(BackupBundle, PathBuf), String> {
     Ok((b, path))
 }
 
-/// Normalizes whitespace and strips leading Basmalah (both plain & Uthmani) from Ayah 1 (except Surah 1 & 9).
+fn is_quran_pause_mark(c: char) -> bool {
+    matches!(c, '\u{06D6}'..='\u{06DC}' | '\u{06DF}'..='\u{06E8}' | '\u{06EA}'..='\u{06ED}')
+}
+
+/// Normalizes whitespace, glues Quranic pause/waqf marks directly to their preceding word,
+/// and strips leading Basmalah (both plain & Uthmani) from Ayah 1 (except Surah 1 & 9).
 pub fn clean_ayah_text(surah_num: usize, ayah_num: usize, raw: &str) -> String {
-    let words: Vec<&str> = raw.trim_start_matches('\u{feff}').split_whitespace().collect();
+    let mut words: Vec<&str> = raw.trim_start_matches('\u{feff}').split_whitespace().collect();
     if ayah_num == 1 && surah_num != 1 && surah_num != 9 && words.len() > 4 {
         let norm = |w: &str| -> String {
             w.chars()
@@ -430,10 +435,23 @@ pub fn clean_ayah_text(surah_num: usize, ayah_num: usize, raw: &str) -> String {
             && norm(words[2]) == "الرحمن"
             && norm(words[3]) == "الرحيم"
         {
-            return words[4..].join(" ");
+            words.drain(0..4);
         }
     }
-    words.join(" ")
+    let mut out = String::with_capacity(raw.len());
+    for w in words {
+        let only_marks = w.chars().all(is_quran_pause_mark);
+        if only_marks && !out.is_empty() {
+            // Glue pause mark directly onto the preceding word (no space before it)
+            out.push_str(w);
+        } else {
+            if !out.is_empty() {
+                out.push(' ');
+            }
+            out.push_str(w);
+        }
+    }
+    out
 }
 
 /// Fetches verified Uthmani Quran text (with full Tashkeel) + Tafsir Muyassar + Sahih International English.
@@ -730,9 +748,11 @@ mod tests {
         assert!(ar("اختلاف").contains('\u{FEFC}'), "اختلاف should use U+FEFC (ﻼ)");
         assert!(ar("ملأ").contains('\u{FEF8}'), "ملأ should use U+FEF8 (ﻸ)");
 
-        // Basmalah separation & double-space collapse
-        let kahf1 = super::clean_ayah_text(18, 1, "بسم الله الرحمن الرحيم  الحمد لله   الذي أنزل");
-        assert_eq!(kahf1, "الحمد لله الذي أنزل");
+        // Basmalah separation, double-space collapse & waqf mark gluing
+        let kahf1 = super::clean_ayah_text(18, 1, "بسم الله الرحمن الرحيم  الحمد لله   الذي أنزل عِوَجَا ۜ");
+        assert_eq!(kahf1, "الحمد لله الذي أنزل عِوَجَاۜ");
+        let kahf5 = super::clean_ayah_text(18, 5, "مَّا لَهُم بِهِۦ مِنْ عِلْمٍ وَلَا لِءَابَآئِهِمْ ۚ كَبُرَتْ");
+        assert_eq!(kahf5, "مَّا لَهُم بِهِۦ مِنْ عِلْمٍ وَلَا لِءَابَآئِهِمْۚ كَبُرَتْ");
         let fatiha1 = super::clean_ayah_text(1, 1, "بسم الله الرحمن الرحيم");
         assert_eq!(fatiha1, "بسم الله الرحمن الرحيم");
     }

@@ -16,6 +16,36 @@ pub fn to_arabic_digits(n: usize) -> String {
         .collect()
 }
 
+/// Prevents Amiri Quran's `ٱ + ل + ك` kerning collision (e.g. `ٱلْكِتَٰبُ`) without touching `ٱللَّهِ`.
+fn fix_alef_lam_kaf(s: &str) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    let mut out = String::with_capacity(s.len() + 8);
+    let mut i = 0;
+    while i < chars.len() {
+        out.push(chars[i]);
+        if chars[i] == '\u{0671}' && i + 1 < chars.len() && chars[i + 1] == '\u{0644}' {
+            // Look past any harakat after ل to see if the next base letter is ك (U+0643)
+            let mut j = i + 2;
+            while j < chars.len()
+                && matches!(
+                    chars[j],
+                    '\u{0610}'..='\u{061A}'
+                        | '\u{064B}'..='\u{065F}'
+                        | '\u{0670}'
+                        | '\u{06D6}'..='\u{06ED}'
+                )
+            {
+                j += 1;
+            }
+            if j < chars.len() && chars[j] == '\u{0643}' {
+                out.push('\u{200C}');
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
 fn xml_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
@@ -160,9 +190,11 @@ impl MushafRenderer {
         ));
         for (i, line) in lines.iter().enumerate() {
             let y = pad_top + font_size * 1.15 + i as f32 * line_h;
-            let escaped = xml_escape(line);
+            // Enforce strict RTL paragraph embedding + prevent Amiri Quran ٱلْك kerning overlap
+            let fixed = fix_alef_lam_kaf(line);
+            let escaped = xml_escape(&fixed);
             svg.push_str(&format!(
-                r#"<text x="{x_pos:.1}" y="{y:.1}" fill="white" font-family="{fam}" font-size="{font_size:.1}" text-anchor="{anchor}" direction="rtl">{escaped}</text>"#,
+                r#"<text x="{x_pos:.1}" y="{y:.1}" fill="white" font-family="{fam}" font-size="{font_size:.1}" text-anchor="{anchor}" direction="rtl">&#x200F;{escaped}&#x200F;</text>"#,
                 fam = self.family,
             ));
         }
