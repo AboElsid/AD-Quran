@@ -2115,30 +2115,35 @@ impl AdQuranApp {
         let timings = self.timing_cache.lock().ok().and_then(|m| m.get(&(rec.id, num)).cloned());
         let has_sync = timings.as_ref().map(|t| !t.is_empty()).unwrap_or(false);
 
-        // Minimal Spotify-style top bar inside the immersive canvas
+        // Minimal Spotify-style top bar inside the immersive canvas (dynamic spacing, zero overlap)
         let avail_w = ui.available_width();
         let (hdr, _) = ui.allocate_exact_size(vec2(avail_w, 54.0), Sense::hover());
         let hp = ui.painter().clone();
         let surah_lbl = format!("سورة {}  ·  {}", SURAHS[num - 1], rec.name);
-        txt(&hp, pos2(hdr.right(), hdr.center().y), Align2::RIGHT_CENTER, &surah_lbl, 16.0, Color32::from_white_alpha(220), avail_w * 0.45);
-        let (back_r, _) = pill_abs(ui, hdr.left() + 88.0, hdr.center().y, "إغلاق", false, false);
+        txt(&hp, pos2(hdr.right(), hdr.center().y), Align2::RIGHT_CENTER, &surah_lbl, 16.0, Color32::from_white_alpha(220), avail_w * 0.42);
+
+        let pill_w = |lbl: &str| hp.layout_no_wrap(a(lbl), FontId::proportional(15.0), TEXT).size().x + 44.0;
+        let mut lx = hdr.left();
+        let bw = pill_w("إغلاق");
+        let (back_r, _) = pill_abs(ui, lx + bw, hdr.center().y, "إغلاق", false, false);
         if back_r.clicked() {
             self.view = View::Home;
         }
-        // Subtle mode pills
-        let mut mx = hdr.left() + 196.0;
+        lx += bw + 14.0;
+
         for (lbl, mode) in [
-            ("الآيات فقط", LyricsMode::AyahOnly),
-            ("التفسير الميسر", LyricsMode::Tafsir),
-            ("الترجمة", LyricsMode::English),
             ("الكل", LyricsMode::Both),
+            ("الترجمة", LyricsMode::English),
+            ("التفسير الميسر", LyricsMode::Tafsir),
+            ("الآيات فقط", LyricsMode::AyahOnly),
         ] {
+            let mw = pill_w(lbl);
             let active = self.lyrics_mode == mode;
-            let (mr, _) = pill_abs(ui, mx, hdr.center().y, lbl, active, false);
+            let (mr, _) = pill_abs(ui, lx + mw, hdr.center().y, lbl, active, false);
             if mr.clicked() {
                 self.lyrics_mode = mode;
             }
-            mx += 116.0;
+            lx += mw + 10.0;
         }
 
         ui.add_space(24.0);

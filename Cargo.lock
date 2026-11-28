@@ -110,9 +110,8 @@ dependencies = [
 
 [[package]]
 name = "ad-quran"
-version = "2.1.1"
+version = "2.1.2"
 dependencies = [
- "arabic_reshaper",
  "dirs",
  "discord-rich-presence",
  "eframe",
@@ -209,16 +208,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ae221649c9976a6f6c56ae1facf410f3ddb33cc661c4b7b61020a912d4237fbc"
 dependencies = [
  "libc",
-]
-
-[[package]]
-name = "arabic_reshaper"
-version = "0.2.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4270bde530a65a71ffa16fdc3bda93d27c322c1d759f92e74e5eddedab7c7c84"
-dependencies = [
- "once_cell",
- "regex",
 ]
 
 [[package]]
