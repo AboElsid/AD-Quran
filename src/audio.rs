@@ -423,6 +423,10 @@ impl AudioEngine {
     }
 
     pub fn play_url(&mut self, url: String) {
+        self.play_url_at(url, 0.0);
+    }
+
+    pub fn play_url_at(&mut self, url: String, start_secs: f32) {
         self.stop();
         let Some(handle) = self.handle.clone() else { return; };
         let gen = self.play_gen.fetch_add(1, Ordering::SeqCst) + 1;
@@ -437,7 +441,7 @@ impl AudioEngine {
         let spd = self.speed;
         loading.store(true, Ordering::SeqCst);
         self.started_at = Some(Instant::now());
-        self.paused_elapsed = Duration::ZERO;
+        self.paused_elapsed = Duration::from_secs_f32(start_secs.max(0.0));
 
         std::thread::spawn(move || {
             let cache_path = audio_cache_path(&url);
@@ -456,6 +460,9 @@ impl AudioEngine {
                             s.set_speed(spd);
                             let src = EnhanceSource::new(dec.convert_samples::<f32>(), enhance);
                             s.append(src);
+                            if start_secs > 1.0 {
+                                let _ = s.try_seek(Duration::from_secs_f32(start_secs));
+                            }
                             if play_gen.load(Ordering::SeqCst) == gen {
                                 if let Ok(mut guard) = sink_arc.lock() {
                                     *guard = Some(s);
@@ -565,6 +572,9 @@ impl AudioEngine {
                     s.set_speed(spd);
                     let src = EnhanceSource::new(dec.convert_samples::<f32>(), enhance);
                     s.append(src);
+                    if start_secs > 1.0 {
+                        let _ = s.try_seek(Duration::from_secs_f32(start_secs));
+                    }
                     if play_gen.load(Ordering::SeqCst) == gen {
                         if let Ok(mut guard) = sink_arc.lock() {
                             *guard = Some(s);
@@ -659,11 +669,9 @@ impl AudioEngine {
         0.0
     }
 
-    /// Jump to a position (0.0..=1.0).
-    pub fn seek_frac(&mut self, frac: f32) {
-        let total = self.total_ms.load(Ordering::Relaxed) as f32 / 1000.0;
-        if total <= 0.0 { return; }
-        let target = Duration::from_secs_f32((total * frac.clamp(0.0, 1.0)).max(0.0));
+    /// Jump to an exact timestamp in seconds.
+    pub fn seek_secs(&mut self, secs: f32) {
+        let target = Duration::from_secs_f32(secs.max(0.0));
         if let Ok(g) = self.sink.lock() {
             if let Some(s) = g.as_ref() {
                 if s.try_seek(target).is_ok() {
@@ -672,6 +680,13 @@ impl AudioEngine {
                 }
             }
         }
+    }
+
+    /// Jump to a position (0.0..=1.0).
+    pub fn seek_frac(&mut self, frac: f32) {
+        let total = self.total_ms.load(Ordering::Relaxed) as f32 / 1000.0;
+        if total <= 0.0 { return; }
+        self.seek_secs(total * frac.clamp(0.0, 1.0));
     }
 }
 

@@ -17,9 +17,10 @@ use eframe::egui::{
 
 use audio::AudioEngine;
 use data::{
-    ar, ar_count, fetch_podcast_episodes, load_liked, load_liked_episodes, load_settings, save_liked,
-    save_liked_episodes, save_settings, surah_cover, AppSettings, Episode, ImageStore, LikedEpisode, LikedItem,
-    PODCASTS, RECITERS, SURAHS,
+    ar, ar_count, export_backup, fetch_ayat_timing, fetch_podcast_episodes, fetch_surah_ayahs, import_backup,
+    load_liked, load_liked_episodes, load_progress, load_settings, save_liked, save_liked_episodes, save_progress,
+    save_settings, surah_cover, AppSettings, AyahItem, AyahTiming, BackupBundle, Episode, ImageStore, LikedEpisode,
+    LikedItem, PODCASTS, RECITERS, SURAHS,
 };
 
 const FONT_BYTES: &[u8] = include_bytes!("ui/font.ttf");
@@ -72,6 +73,32 @@ fn txt(p: &Painter, pos: Pos2, al: Align2, s: &str, size: f32, col: Color32, max
     let rect = al.anchor_size(pos, g.size());
     p.galley(rect.min, g, col);
     rect
+}
+
+/// Wraps text into lines that fit within `max_w` (shaping Arabic per line for clean RTL wrapping).
+fn wrap_lines(p: &Painter, text: &str, size: f32, max_w: f32, shape_ar: bool) -> Vec<String> {
+    let font = FontId::proportional(size);
+    let mut lines = Vec::new();
+    let mut cur = String::new();
+    for word in text.split_whitespace() {
+        let cand = if cur.is_empty() {
+            word.to_string()
+        } else {
+            format!("{} {}", cur, word)
+        };
+        let shaped = if shape_ar { a(&cand) } else { cand.clone() };
+        let w = p.layout_no_wrap(shaped, font.clone(), TEXT).size().x;
+        if w > max_w && !cur.is_empty() {
+            lines.push(cur);
+            cur = word.to_string();
+        } else {
+            cur = cand;
+        }
+    }
+    if !cur.is_empty() {
+        lines.push(cur);
+    }
+    lines
 }
 
 fn mix(x: Color32, y: Color32, t: f32) -> Color32 {
@@ -248,6 +275,14 @@ fn ic_sparkle(p: &Painter, c: Pos2, s: f32, col: Color32, filled: bool) {
         fan(p, c, &pts, col);
     }
     p.add(Shape::closed_line(pts, Stroke::new(1.4_f32, col)));
+}
+
+fn ic_lyrics(p: &Painter, c: Pos2, s: f32, col: Color32) {
+    let st = Stroke::new((s * 0.11).max(1.5), col);
+    let hw = s * 0.44;
+    p.line_segment([pos2(c.x - hw, c.y - s * 0.28), pos2(c.x + hw, c.y - s * 0.28)], st);
+    p.line_segment([pos2(c.x - hw, c.y), pos2(c.x + hw, c.y)], st);
+    p.line_segment([pos2(c.x - hw * 0.25, c.y + s * 0.28), pos2(c.x + hw, c.y + s * 0.28)], st);
 }
 
 fn ic_volume(p: &Painter, c: Pos2, s: f32, col: Color32, vol: f32, muted: bool) {
@@ -461,10 +496,19 @@ enum View {
     Podcasts,
     Podcast(usize),
     Liked,
+    Lyrics,
     Azkar,
     Settings,
     Privacy,
     Search,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum LyricsMode {
+    Tafsir,
+    English,
+    Both,
+    AyahOnly,
 }
 
 #[derive(Clone)]
@@ -495,6 +539,15 @@ struct AdQuranApp {
     settings: AppSettings,
     liked: Vec<LikedItem>,
     liked_eps: Vec<LikedEpisode>,
+    progress: HashMap<String, f32>,
+    last_prog_save: std::time::Instant,
+    lyrics_mode: LyricsMode,
+    ayah_cache: Arc<Mutex<HashMap<usize, Vec<AyahItem>>>>,
+    ayah_loading: Arc<Mutex<HashMap<usize, bool>>>,
+    timing_cache: Arc<Mutex<HashMap<(u32, usize), Vec<AyahTiming>>>>,
+    timing_loading: Arc<Mutex<HashMap<(u32, usize), bool>>>,
+    last_active_ayah: usize,
+    backup_msg: Option<(String, bool)>,
     images: ImageStore,
     logo_tex: Option<egui::TextureHandle>,
     audio: AudioEngine,
@@ -563,6 +616,15 @@ impl AdQuranApp {
             settings,
             liked: load_liked(),
             liked_eps: load_liked_episodes(),
+            progress: load_progress(),
+            last_prog_save: std::time::Instant::now(),
+            lyrics_mode: LyricsMode::Tafsir,
+            ayah_cache: Arc::new(Mutex::new(HashMap::new())),
+            ayah_loading: Arc::new(Mutex::new(HashMap::new())),
+            timing_cache: Arc::new(Mutex::new(HashMap::new())),
+            timing_loading: Arc::new(Mutex::new(HashMap::new())),
+            last_active_ayah: 0,
+            backup_msg: None,
             images: ImageStore::new(),
             logo_tex,
             audio,
@@ -597,12 +659,41 @@ impl AdQuranApp {
         }
     }
 
+    fn track_progress_key(&self) -> Option<String> {
+        match &self.track {
+            Some(Track::Surah { rec_idx, num }) => Some(format!("surah:{}:{}", RECITERS[*rec_idx].id, num)),
+            Some(Track::PodcastEp { url, .. }) => Some(format!("ep:{}", url)),
+            None => None,
+        }
+    }
+
+    fn save_current_progress(&mut self, force: bool) {
+        if !force && self.last_prog_save.elapsed() < std::time::Duration::from_secs(3) {
+            return;
+        }
+        let Some(key) = self.track_progress_key() else { return };
+        if self.audio.loading.load(Ordering::Relaxed) {
+            return;
+        }
+        let el = self.audio.elapsed_f32();
+        let total = self.audio.total_secs() as f32;
+        if el > 5.0 && (total <= 0.0 || el < total - 5.0) {
+            self.progress.insert(key, el);
+            save_progress(&self.progress);
+            self.last_prog_save = std::time::Instant::now();
+        }
+    }
+
     fn play_surah(&mut self, rec_idx: usize, num: usize) {
+        self.save_current_progress(true);
         self.active_rec = rec_idx;
         let url = RECITERS[rec_idx].surah_url(num);
+        let key = format!("surah:{}:{}", RECITERS[rec_idx].id, num);
+        let resume = self.progress.get(&key).copied().unwrap_or(0.0);
         self.track = Some(Track::Surah { rec_idx, num });
         self.scrub = None;
-        self.audio.play_url(url);
+        self.last_active_ayah = 0;
+        self.audio.play_url_at(url, resume);
         self.settings.last_rec_idx = rec_idx;
         self.settings.last_surah = num;
         save_settings(&self.settings);
@@ -610,17 +701,21 @@ impl AdQuranApp {
     }
 
     fn play_episode(&mut self, pod_idx: usize, ep_idx: usize) {
+        self.save_current_progress(true);
         let id = PODCASTS[pod_idx].id;
         let ep_opt = self.pod_eps.lock().ok().and_then(|m| m.get(id).and_then(|v| v.get(ep_idx).cloned()));
         if let Some(ep) = ep_opt {
+            let key = format!("ep:{}", ep.url);
+            let resume = self.progress.get(&key).copied().unwrap_or(0.0);
             self.track = Some(Track::PodcastEp { pod_idx, ep_idx, title: ep.name, url: ep.url.clone() });
             self.scrub = None;
-            self.audio.play_url(ep.url);
+            self.audio.play_url_at(ep.url, resume);
             self.sync_discord();
         }
     }
 
     fn play_liked_episode(&mut self, item: &LikedEpisode) {
+        self.save_current_progress(true);
         let pod_idx = PODCASTS.iter().position(|p| p.id == item.pod_id).unwrap_or(0);
         let ep_idx = self
             .pod_eps
@@ -628,6 +723,8 @@ impl AdQuranApp {
             .ok()
             .and_then(|m| m.get(PODCASTS[pod_idx].id).and_then(|v| v.iter().position(|e| e.url == item.url)))
             .unwrap_or(0);
+        let key = format!("ep:{}", item.url);
+        let resume = self.progress.get(&key).copied().unwrap_or(0.0);
         self.track = Some(Track::PodcastEp {
             pod_idx,
             ep_idx,
@@ -635,8 +732,54 @@ impl AdQuranApp {
             url: item.url.clone(),
         });
         self.scrub = None;
-        self.audio.play_url(item.url.clone());
+        self.audio.play_url_at(item.url.clone(), resume);
         self.sync_discord();
+    }
+
+    fn ensure_surah_lyrics_loaded(&self, ctx: &egui::Context, rec_id: u32, num: usize) {
+        // 1) Surah text + Tafsir + English
+        let need_ayahs = !self.ayah_cache.lock().map(|m| m.contains_key(&num)).unwrap_or(false)
+            && !self.ayah_loading.lock().map(|m| *m.get(&num).unwrap_or(&false)).unwrap_or(false);
+        if need_ayahs {
+            if let Ok(mut l) = self.ayah_loading.lock() {
+                l.insert(num, true);
+            }
+            let cache = self.ayah_cache.clone();
+            let loading = self.ayah_loading.clone();
+            let ctx_c = ctx.clone();
+            std::thread::spawn(move || {
+                let items = fetch_surah_ayahs(num);
+                if let Ok(mut m) = cache.lock() {
+                    m.insert(num, items);
+                }
+                if let Ok(mut l) = loading.lock() {
+                    l.insert(num, false);
+                }
+                ctx_c.request_repaint();
+            });
+        }
+        // 2) Reciter millisecond timings
+        let tkey = (rec_id, num);
+        let need_timing = !self.timing_cache.lock().map(|m| m.contains_key(&tkey)).unwrap_or(false)
+            && !self.timing_loading.lock().map(|m| *m.get(&tkey).unwrap_or(&false)).unwrap_or(false);
+        if need_timing {
+            if let Ok(mut l) = self.timing_loading.lock() {
+                l.insert(tkey, true);
+            }
+            let cache = self.timing_cache.clone();
+            let loading = self.timing_loading.clone();
+            let ctx_c = ctx.clone();
+            std::thread::spawn(move || {
+                let items = fetch_ayat_timing(rec_id, num);
+                if let Ok(mut m) = cache.lock() {
+                    m.insert(tkey, items);
+                }
+                if let Ok(mut l) = loading.lock() {
+                    l.insert(tkey, false);
+                }
+                ctx_c.request_repaint();
+            });
+        }
     }
 
     fn ensure_podcast_loaded(&self, ctx: &egui::Context, pod_idx: usize) {
@@ -756,6 +899,7 @@ impl AdQuranApp {
             View::Podcasts => "pods".into(),
             View::Podcast(i) => format!("pod{i}"),
             View::Liked => "liked".into(),
+            View::Lyrics => "lyrics".into(),
             View::Settings => "settings".into(),
             View::Privacy => "privacy".into(),
             View::Search => "search".into(),
@@ -1038,8 +1182,14 @@ impl eframe::App for AdQuranApp {
         // keep UI alive while audio is loading/playing, idle otherwise
         let busy = self.track.is_some() && (self.audio.loading.load(Ordering::Relaxed) || !self.audio.is_paused());
         if busy {
+            self.save_current_progress(false);
             ctx.request_repaint_after(std::time::Duration::from_millis(120));
             if self.audio.is_finished() {
+                if let Some(k) = self.track_progress_key() {
+                    if self.progress.remove(&k).is_some() {
+                        save_progress(&self.progress);
+                    }
+                }
                 if self.repeat {
                     if let Some(t) = self.track.clone() {
                         match t {
@@ -1164,6 +1314,7 @@ impl eframe::App for AdQuranApp {
                         View::Podcasts => self.ui_podcasts(ui),
                         View::Podcast(idx) => self.ui_podcast_detail(ui, ctx, idx),
                         View::Liked => self.ui_liked(ui),
+                        View::Lyrics => self.ui_lyrics(ui, ctx),
                         View::Azkar => self.ui_azkar(ui),
                         View::Settings => self.ui_settings(ui),
                         View::Privacy => self.ui_privacy(ui),
@@ -1516,6 +1667,22 @@ impl AdQuranApp {
                     self.audio.enhance.store(self.settings.enhance, Ordering::SeqCst);
                     save_settings(&self.settings);
                 }
+                let lyrics_on = self.view == View::Lyrics;
+                let r = icon_btn(ui, pos2(cx + 158.0, cy1), 36.0, "pl_lyrics", |p, c, t| {
+                    ic_lyrics(p, c, 18.0, if lyrics_on { GOLD } else { mix(MUTED, TEXT, t) });
+                });
+                let r = r.on_hover_text(a("الآيات والتفسير المتزامن"));
+                if r.clicked() {
+                    if lyrics_on {
+                        self.view = View::Home;
+                    } else {
+                        if !matches!(self.track, Some(Track::Surah { .. })) {
+                            let s = self.settings.last_surah.clamp(1, 114);
+                            self.play_surah(self.active_rec, s);
+                        }
+                        self.view = View::Lyrics;
+                    }
+                }
 
                 // progress
                 let cy2 = rect.bottom() - 24.0;
@@ -1812,6 +1979,156 @@ impl AdQuranApp {
         }
     }
 
+    fn ui_lyrics(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let Some(Track::Surah { rec_idx, num }) = self.track.clone() else {
+            self.title_row(ui, "الآيات والتفسير المتزامن", "شغّل أي سورة لعرض الآيات والتفسير والترجمة متزامنة مع التلاوة");
+            return;
+        };
+        let rec = &RECITERS[rec_idx];
+        self.ensure_surah_lyrics_loaded(ctx, rec.id, num);
+
+        let ayahs = self.ayah_cache.lock().ok().and_then(|m| m.get(&num).cloned());
+        let timings = self.timing_cache.lock().ok().and_then(|m| m.get(&(rec.id, num)).cloned());
+        let has_sync = timings.as_ref().map(|t| !t.is_empty()).unwrap_or(false);
+
+        let sub = if has_sync {
+            format!("{} · متزامن مع التلاوة — اضغط على أي آية للانتقال إليها", rec.name)
+        } else {
+            format!("{} · التفسير الميسر والترجمة المعتمدة", rec.name)
+        };
+        self.title_row(ui, &format!("سورة {}", SURAHS[num - 1]), &sub);
+
+        // Mode switcher chips
+        let w = ui.available_width();
+        ui.allocate_ui_with_layout(vec2(w, 38.0), Layout::right_to_left(Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 10.0;
+            for (lbl, mode) in [
+                ("التفسير الميسر", LyricsMode::Tafsir),
+                ("الترجمة الإنجليزية", LyricsMode::English),
+                ("الاثنين معاً", LyricsMode::Both),
+                ("الآيات فقط", LyricsMode::AyahOnly),
+            ] {
+                if chip(ui, lbl, self.lyrics_mode == mode).clicked() {
+                    self.lyrics_mode = mode;
+                }
+            }
+        });
+        ui.add_space(14.0);
+
+        let Some(list) = ayahs else {
+            let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 90.0), Sense::hover());
+            txt(&ui.painter().clone(), rect.center(), Align2::CENTER_CENTER, "جاري تحميل الآيات والتفسير الميسر...", 15.0, MUTED, rect.width());
+            ctx.request_repaint_after(std::time::Duration::from_millis(250));
+            return;
+        };
+        if list.is_empty() {
+            let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 90.0), Sense::hover());
+            txt(&ui.painter().clone(), rect.center(), Align2::CENTER_CENTER, "تعذر تحميل الآيات، تأكد من الاتصال بالإنترنت.", 15.0, MUTED, rect.width());
+            return;
+        }
+
+        let elapsed_ms = (self.audio.elapsed_f32() * 1000.0) as u64;
+        let active_ayah = timings.as_ref().and_then(|ts| {
+            ts.iter()
+                .find(|t| elapsed_ms >= t.start_ms && elapsed_ms < t.end_ms)
+                .or_else(|| ts.iter().rev().find(|t| elapsed_ms >= t.start_ms))
+                .map(|t| t.ayah)
+        }).unwrap_or(0);
+
+        let scroll_now = active_ayah > 0 && active_ayah != self.last_active_ayah;
+        if scroll_now {
+            self.last_active_ayah = active_ayah;
+        }
+
+        let card_w = ui.available_width();
+        let text_w = (card_w - 86.0).max(180.0);
+        let p_measure = ui.painter().clone();
+
+        for item in &list {
+            let is_active = active_ayah == item.number;
+            let ayah_size = if is_active { 23.0 } else { 19.5 };
+            let ayah_lines = wrap_lines(&p_measure, &item.text, ayah_size, text_w, true);
+            let show_tafsir = matches!(self.lyrics_mode, LyricsMode::Tafsir | LyricsMode::Both) && !item.tafsir.is_empty();
+            let show_en = matches!(self.lyrics_mode, LyricsMode::English | LyricsMode::Both) && !item.en.is_empty();
+            let tafsir_lines = if show_tafsir { wrap_lines(&p_measure, &item.tafsir, 13.5, text_w, true) } else { vec![] };
+            let en_lines = if show_en { wrap_lines(&p_measure, &item.en, 13.0, text_w, false) } else { vec![] };
+
+            let ayah_lh = if is_active { 36.0 } else { 31.0 };
+            let mut h = 28.0 + ayah_lines.len().max(1) as f32 * ayah_lh;
+            if !tafsir_lines.is_empty() {
+                h += 10.0 + tafsir_lines.len() as f32 * 22.0;
+            }
+            if !en_lines.is_empty() {
+                h += 10.0 + en_lines.len() as f32 * 20.0;
+            }
+
+            let (rect, _) = ui.allocate_exact_size(vec2(card_w, h), Sense::hover());
+            let resp = click(ui, rect, ("ayah", num, item.number));
+            let t = hov(ui, &resp);
+
+            if scroll_now && is_active {
+                ui.scroll_to_rect(rect, Some(Align::Center));
+            }
+
+            if ui.is_rect_visible(rect) {
+                let p = ui.painter().clone();
+                let bg = if is_active {
+                    GOLD.gamma_multiply(0.16)
+                } else {
+                    mix(CARD, CARD_HI, t * 0.6)
+                };
+                p.rect_filled(rect, 18.0, bg);
+                p.rect_stroke(
+                    rect,
+                    18.0,
+                    Stroke::new(
+                        if is_active { 1.5_f32 } else { 1.0_f32 },
+                        if is_active { GOLD.gamma_multiply(0.85) } else { Color32::from_white_alpha(12) },
+                    ),
+                );
+                // Ayah number badge on the far right
+                let bc = pos2(rect.right() - 32.0, rect.top() + 30.0);
+                p.circle_filled(bc, 16.0, if is_active { GOLD } else { Color32::from_white_alpha(18) });
+                txt(&p, bc, Align2::CENTER_CENTER, &item.number.to_string(), 12.5, if is_active { INK } else { MUTED }, 30.0);
+
+                let rx = rect.right() - 60.0;
+                let mut y = rect.top() + 18.0;
+                let acol = if is_active { TEXT } else { Color32::from_rgb(218, 218, 224) };
+                for line in &ayah_lines {
+                    txt(&p, pos2(rx, y + ayah_lh * 0.45), Align2::RIGHT_CENTER, line, ayah_size, acol, text_w + 10.0);
+                    y += ayah_lh;
+                }
+                if !tafsir_lines.is_empty() {
+                    y += 8.0;
+                    let tcol = if is_active { Color32::from_rgb(220, 220, 228) } else { MUTED };
+                    for line in &tafsir_lines {
+                        txt(&p, pos2(rx, y + 10.0), Align2::RIGHT_CENTER, line, 13.5, tcol, text_w + 10.0);
+                        y += 22.0;
+                    }
+                }
+                if !en_lines.is_empty() {
+                    y += 8.0;
+                    let ecol = if is_active { GOLD_HI } else { MUTED };
+                    for line in &en_lines {
+                        let g = p.layout_no_wrap(line.clone(), FontId::proportional(13.0), ecol);
+                        p.galley(pos2(rect.left() + 24.0, y), g, ecol);
+                        y += 20.0;
+                    }
+                }
+            }
+
+            if resp.clicked() {
+                if let Some(ts) = timings.as_ref() {
+                    if let Some(tm) = ts.iter().find(|x| x.ayah == item.number) {
+                        self.audio.seek_secs(tm.start_ms as f32 / 1000.0);
+                        self.last_active_ayah = item.number;
+                    }
+                }
+            }
+            ui.add_space(10.0);
+        }
+    }
+
     fn ui_azkar(&mut self, ui: &mut egui::Ui) {
         self.ui_chips(ui);
         self.title_row(ui, "أذكار الصباح والمساء", "اضغط على الذكر للعدّ");
@@ -1903,6 +2220,54 @@ impl AdQuranApp {
         let (resp, _) = pill_abs(ui, rect.left() + 170.0, rect.center().y, "مسح الذاكرة المؤقتة", false, false);
         if resp.clicked() {
             self.images.clear_cache();
+        }
+        ui.add_space(12.0);
+        // Backup & Sync (Export / Import JSON)
+        let (brect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 88.0), Sense::hover());
+        let bp = ui.painter().clone();
+        bp.rect_filled(brect, 18.0, CARD);
+        txt(&bp, pos2(brect.right() - 24.0, brect.center().y - 14.0), Align2::RIGHT_CENTER, "النسخ الاحتياطي والمزامنة (JSON)", 16.5, TEXT, brect.width() - 320.0);
+        let bsub = match &self.backup_msg {
+            Some((m, _)) => m.as_str(),
+            None => "تصدير أو استيراد المفضلة وتقدم الاستماع في ملف AD-Quran-Backup.json على سطح المكتب",
+        };
+        let bcol = match &self.backup_msg {
+            Some((_, true)) => GOLD_HI,
+            Some((_, false)) => ROSE,
+            None => MUTED,
+        };
+        txt(&bp, pos2(brect.right() - 24.0, brect.center().y + 14.0), Align2::RIGHT_CENTER, bsub, 12.5, bcol, brect.width() - 320.0);
+        let (ebtn, _) = pill_abs(ui, brect.left() + 142.0, brect.center().y, "تصدير نسخة", true, false);
+        if ebtn.clicked() {
+            self.save_current_progress(true);
+            let bundle = BackupBundle {
+                settings: self.settings.clone(),
+                liked: self.liked.clone(),
+                liked_eps: self.liked_eps.clone(),
+                progress: self.progress.clone(),
+            };
+            self.backup_msg = match export_backup(&bundle) {
+                Ok(_) => Some(("تم حفظ النسخة الاحتياطية بنجاح على سطح المكتب (AD-Quran-Backup.json)".to_string(), true)),
+                Err(e) => Some((format!("فشل التصدير: {}", e), false)),
+            };
+        }
+        let (ibtn, _) = pill_abs(ui, brect.left() + 286.0, brect.center().y, "استيراد نسخة", false, false);
+        if ibtn.clicked() {
+            self.backup_msg = match import_backup() {
+                Ok((b, _)) => {
+                    self.settings = b.settings;
+                    self.liked = b.liked;
+                    self.liked_eps = b.liked_eps;
+                    self.progress = b.progress;
+                    self.audio.enhance.store(self.settings.enhance, Ordering::SeqCst);
+                    save_settings(&self.settings);
+                    save_liked(&self.liked);
+                    save_liked_episodes(&self.liked_eps);
+                    save_progress(&self.progress);
+                    Some(("تم استيراد المفضلة وتقدم الاستماع بنجاح!".to_string(), true))
+                }
+                Err(e) => Some((e, false)),
+            };
         }
         ui.add_space(12.0);
         // Privacy & Security card inside Settings

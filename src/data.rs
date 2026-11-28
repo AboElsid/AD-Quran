@@ -212,6 +212,29 @@ pub struct LikedEpisode {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AyahItem {
+    pub number: usize,
+    pub text: String,
+    pub tafsir: String,
+    pub en: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AyahTiming {
+    pub ayah: usize,
+    pub start_ms: u64,
+    pub end_ms: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BackupBundle {
+    pub settings: AppSettings,
+    pub liked: Vec<LikedItem>,
+    pub liked_eps: Vec<LikedEpisode>,
+    pub progress: HashMap<String, f32>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AppSettings {
     pub enhance: bool,
     pub autoplay: bool,
@@ -255,6 +278,123 @@ pub fn load_liked_episodes() -> Vec<LikedEpisode> {
 pub fn save_liked_episodes(items: &[LikedEpisode]) {
     let p = cache_root().join("liked_episodes.json");
     if let Ok(j) = serde_json::to_string_pretty(items) { let _ = std::fs::write(p, j); }
+}
+
+pub fn load_progress() -> HashMap<String, f32> {
+    let p = cache_root().join("progress.json");
+    std::fs::read_to_string(p).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+}
+pub fn save_progress(map: &HashMap<String, f32>) {
+    let p = cache_root().join("progress.json");
+    if let Ok(j) = serde_json::to_string_pretty(map) { let _ = std::fs::write(p, j); }
+}
+
+pub fn backup_file_path() -> PathBuf {
+    dirs::desktop_dir()
+        .or_else(dirs::document_dir)
+        .unwrap_or_else(cache_root)
+        .join("AD-Quran-Backup.json")
+}
+
+pub fn export_backup(bundle: &BackupBundle) -> Result<PathBuf, String> {
+    let path = backup_file_path();
+    let json = serde_json::to_string_pretty(bundle).map_err(|e| e.to_string())?;
+    std::fs::write(&path, json).map_err(|e| e.to_string())?;
+    Ok(path)
+}
+
+pub fn import_backup() -> Result<(BackupBundle, PathBuf), String> {
+    let path = backup_file_path();
+    let s = std::fs::read_to_string(&path).map_err(|_| "لم يتم العثور على ملف AD-Quran-Backup.json على سطح المكتب".to_string())?;
+    let b: BackupBundle = serde_json::from_str(&s).map_err(|_| "صيغة ملف النسخة الاحتياطية غير صالحة".to_string())?;
+    Ok((b, path))
+}
+
+/// Fetches verified Quran text + Tafsir Muyassar + Sahih International English (cached locally).
+pub fn fetch_surah_ayahs(num: usize) -> Vec<AyahItem> {
+    let dir = cache_root().join("surah_data");
+    let _ = std::fs::create_dir_all(&dir);
+    let cache_file = dir.join(format!("{:03}.json", num));
+    if let Ok(s) = std::fs::read_to_string(&cache_file) {
+        if let Ok(v) = serde_json::from_str::<Vec<AyahItem>>(&s) {
+            if !v.is_empty() {
+                return v;
+            }
+        }
+    }
+    let url = format!("https://api.alquran.cloud/v1/surah/{}/editions/quran-simple-clean,ar.muyassar,en.sahih", num);
+    let Ok(resp) = ureq::get(&url).set("User-Agent", "AD-Quran/2.0").call() else { return Vec::new(); };
+    let Ok(val) = resp.into_json::<serde_json::Value>() else { return Vec::new(); };
+    let Some(editions) = val.get("data").and_then(|d| d.as_array()) else { return Vec::new(); };
+    if editions.len() < 3 {
+        return Vec::new();
+    }
+    let Some(ar_list) = editions[0].get("ayahs").and_then(|a| a.as_array()) else { return Vec::new(); };
+    let tafsir_list = editions[1].get("ayahs").and_then(|a| a.as_array());
+    let en_list = editions[2].get("ayahs").and_then(|a| a.as_array());
+
+    let mut out = Vec::with_capacity(ar_list.len());
+    for (i, a) in ar_list.iter().enumerate() {
+        let number = a.get("numberInSurah").and_then(|n| n.as_u64()).unwrap_or((i + 1) as u64) as usize;
+        let text = a
+            .get("text")
+            .and_then(|t| t.as_str())
+            .unwrap_or("")
+            .trim_start_matches('\u{feff}')
+            .trim()
+            .to_string();
+        let tafsir = tafsir_list
+            .and_then(|l| l.get(i))
+            .and_then(|x| x.get("text"))
+            .and_then(|t| t.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let en = en_list
+            .and_then(|l| l.get(i))
+            .and_then(|x| x.get("text"))
+            .and_then(|t| t.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        out.push(AyahItem { number, text, tafsir, en });
+    }
+    if !out.is_empty() {
+        if let Ok(j) = serde_json::to_string(&out) {
+            let _ = std::fs::write(&cache_file, j);
+        }
+    }
+    out
+}
+
+/// Fetches millisecond-accurate Ayah timings from mp3quran.net (cached locally).
+pub fn fetch_ayat_timing(rec_id: u32, num: usize) -> Vec<AyahTiming> {
+    let dir = cache_root().join("ayat_timing");
+    let _ = std::fs::create_dir_all(&dir);
+    let cache_file = dir.join(format!("{}_{:03}.json", rec_id, num));
+    if let Ok(s) = std::fs::read_to_string(&cache_file) {
+        if let Ok(v) = serde_json::from_str::<Vec<AyahTiming>>(&s) {
+            return v;
+        }
+    }
+    let url = format!("https://mp3quran.net/api/v3/ayat_timing?surah={}&read={}", num, rec_id);
+    let Ok(resp) = ureq::get(&url).set("User-Agent", "AD-Quran/2.0").call() else { return Vec::new(); };
+    let Ok(val) = resp.into_json::<serde_json::Value>() else { return Vec::new(); };
+    let mut out = Vec::new();
+    if let Some(arr) = val.as_array() {
+        for item in arr {
+            let ayah = item.get("ayah").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+            let start_ms = item.get("start_time").and_then(|v| v.as_u64()).unwrap_or(0);
+            let end_ms = item.get("end_time").and_then(|v| v.as_u64()).unwrap_or(0);
+            if ayah > 0 && end_ms > start_ms {
+                out.push(AyahTiming { ayah, start_ms, end_ms });
+            }
+        }
+    }
+    if let Ok(j) = serde_json::to_string(&out) {
+        let _ = std::fs::write(&cache_file, j);
+    }
+    out
 }
 
 pub fn fetch_podcast_episodes(series_id: &str) -> Vec<Episode> {
