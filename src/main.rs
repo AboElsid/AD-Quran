@@ -1,0 +1,1802 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod audio;
+mod data;
+mod discord;
+mod updater;
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
+
+use eframe::egui::{
+    self, pos2, vec2, Align, Align2, Color32, CursorIcon, FontData, FontDefinitions, FontFamily, FontId, Id, Layout,
+    Margin, Mesh, Painter, Pos2, Rect, Rounding, Sense, Shadow, Shape, Stroke, Vec2,
+};
+
+use audio::AudioEngine;
+use data::{
+    ar, fetch_podcast_episodes, load_liked, load_settings, save_liked, save_settings, surah_cover, AppSettings,
+    Episode, ImageStore, LikedItem, PODCASTS, RECITERS, SURAHS,
+};
+
+const FONT_BYTES: &[u8] = include_bytes!("ui/font.ttf");
+const LOGO_SVG: &[u8] = include_bytes!("../quran-logo.svg");
+
+// ───────────────────────────── Palette ─────────────────────────────
+const BG: Color32 = Color32::from_rgb(9, 9, 11);
+const SURFACE: Color32 = Color32::from_rgb(14, 14, 17);
+const CARD: Color32 = Color32::from_rgb(22, 22, 26);
+const CARD_HI: Color32 = Color32::from_rgb(34, 34, 40);
+const GOLD: Color32 = Color32::from_rgb(225, 29, 38);
+const GOLD_HI: Color32 = Color32::from_rgb(255, 62, 72);
+const WINE: Color32 = Color32::from_rgb(90, 12, 18);
+const ROSE: Color32 = Color32::from_rgb(225, 29, 38);
+const TEXT: Color32 = Color32::from_rgb(245, 245, 247);
+const MUTED: Color32 = Color32::from_rgb(154, 154, 164);
+const INK: Color32 = Color32::from_rgb(255, 255, 255);
+
+// ───────────────────────────── Text helpers ─────────────────────────────
+thread_local! {
+    static AR_CACHE: RefCell<HashMap<String, String>> = RefCell::new(HashMap::new());
+}
+
+/// Cached Arabic shaping (reshape + bidi) so we don't redo it every frame.
+fn a(s: &str) -> String {
+    AR_CACHE.with(|c| {
+        if let Some(v) = c.borrow().get(s) {
+            return v.clone();
+        }
+        let v = ar(s);
+        if c.borrow().len() < 4000 {
+            c.borrow_mut().insert(s.to_string(), v.clone());
+        }
+        v
+    })
+}
+
+/// Paint (shaped) Arabic text anchored at `pos`. Truncates logically with "…" if wider than `max_w`.
+fn txt(p: &Painter, pos: Pos2, al: Align2, s: &str, size: f32, col: Color32, max_w: f32) -> Rect {
+    let font = FontId::proportional(size);
+    let mut g = p.layout_no_wrap(a(s), font.clone(), col);
+    if g.size().x > max_w {
+        let mut chars: Vec<char> = s.chars().collect();
+        while g.size().x > max_w && chars.len() > 1 {
+            chars.pop();
+            let cand: String = chars.iter().collect::<String>() + "…";
+            g = p.layout_no_wrap(a(&cand), font.clone(), col);
+        }
+    }
+    let rect = al.anchor_size(pos, g.size());
+    p.galley(rect.min, g, col);
+    rect
+}
+
+fn mix(x: Color32, y: Color32, t: f32) -> Color32 {
+    x.lerp_to_gamma(y, t.clamp(0.0, 1.0))
+}
+
+fn fmt_time(s: u64) -> String {
+    format!("{}:{:02}", s / 60, s % 60)
+}
+
+// ───────────────────────────── Interaction helpers ─────────────────────────────
+fn click(ui: &egui::Ui, rect: Rect, key: impl std::hash::Hash) -> egui::Response {
+    ui.interact(rect, ui.id().with(key), Sense::click()).on_hover_cursor(CursorIcon::PointingHand)
+}
+
+/// Smooth 0→1 hover animation.
+fn hov(ui: &egui::Ui, r: &egui::Response) -> f32 {
+    ui.ctx().animate_bool_with_time(r.id.with("hov"), r.hovered(), 0.14)
+}
+
+// ───────────────────────────── Drawing primitives ─────────────────────────────
+fn rr_points(rect: Rect, r: f32) -> Vec<Pos2> {
+    let r = r.min(rect.width() / 2.0).min(rect.height() / 2.0);
+    let seg = 8;
+    let corners = [
+        (rect.right() - r, rect.top() + r, -90.0_f32),
+        (rect.right() - r, rect.bottom() - r, 0.0),
+        (rect.left() + r, rect.bottom() - r, 90.0),
+        (rect.left() + r, rect.top() + r, 180.0),
+    ];
+    let mut v = Vec::with_capacity(4 * (seg + 1));
+    for (cx, cy, start) in corners {
+        for i in 0..=seg {
+            let ang = (start + 90.0 * i as f32 / seg as f32).to_radians();
+            v.push(pos2(cx + r * ang.cos(), cy + r * ang.sin()));
+        }
+    }
+    v
+}
+
+/// Rounded rectangle filled with a *linear* gradient (colour is computed per vertex).
+fn rounded_grad(p: &Painter, rect: Rect, r: f32, f: impl Fn(Pos2) -> Color32) {
+    let pts = rr_points(rect, r);
+    let mut m = Mesh::default();
+    m.colored_vertex(rect.center(), f(rect.center()));
+    for q in &pts {
+        m.colored_vertex(*q, f(*q));
+    }
+    let n = pts.len() as u32;
+    for i in 0..n {
+        m.add_triangle(0, 1 + i, 1 + (i + 1) % n);
+    }
+    p.add(Shape::mesh(m));
+}
+
+fn fan(p: &Painter, c: Pos2, pts: &[Pos2], col: Color32) {
+    let mut m = Mesh::default();
+    m.colored_vertex(c, col);
+    for q in pts {
+        m.colored_vertex(*q, col);
+    }
+    let n = pts.len() as u32;
+    for i in 0..n {
+        m.add_triangle(0, 1 + i, 1 + (i + 1) % n);
+    }
+    p.add(Shape::mesh(m));
+}
+
+fn star8(p: &Painter, c: Pos2, s: f32, stroke: Stroke) {
+    p.rect_stroke(Rect::from_center_size(c, Vec2::splat(s * 2.0)), Rounding::ZERO, stroke);
+    let d = s * 1.414;
+    p.add(Shape::closed_line(
+        vec![pos2(c.x, c.y - d), pos2(c.x + d, c.y), pos2(c.x, c.y + d), pos2(c.x - d, c.y)],
+        stroke,
+    ));
+}
+
+fn arc(p: &Painter, c: Pos2, rad: f32, a0: f32, a1: f32, st: Stroke) {
+    let pts: Vec<Pos2> = (0..=14)
+        .map(|i| {
+            let ang = (a0 + (a1 - a0) * i as f32 / 14.0).to_radians();
+            pos2(c.x + rad * ang.cos(), c.y + rad * ang.sin())
+        })
+        .collect();
+    p.add(Shape::line(pts, st));
+}
+
+// ───────────────────────────── Icons (all vector, no icon font needed) ─────────────────────────────
+fn ic_play(p: &Painter, c: Pos2, s: f32, col: Color32) {
+    let pts = vec![pos2(c.x - 0.30 * s, c.y - 0.46 * s), pos2(c.x - 0.30 * s, c.y + 0.46 * s), pos2(c.x + 0.50 * s, c.y)];
+    p.add(Shape::convex_polygon(pts, col, Stroke::new(s * 0.12, col)));
+}
+
+fn ic_pause(p: &Painter, c: Pos2, s: f32, col: Color32) {
+    for dx in [-0.22_f32, 0.22] {
+        p.rect_filled(Rect::from_center_size(pos2(c.x + dx * s, c.y), vec2(0.24 * s, 0.9 * s)), s * 0.06, col);
+    }
+}
+
+fn ic_skip(p: &Painter, c: Pos2, s: f32, col: Color32, next: bool) {
+    let d = if next { 1.0 } else { -1.0 };
+    let tri = vec![
+        pos2(c.x - d * 0.42 * s, c.y - 0.42 * s),
+        pos2(c.x - d * 0.42 * s, c.y + 0.42 * s),
+        pos2(c.x + d * 0.34 * s, c.y),
+    ];
+    p.add(Shape::convex_polygon(tri, col, Stroke::new(s * 0.1, col)));
+    p.rect_filled(
+        Rect::from_center_size(pos2(c.x + d * 0.46 * s, c.y), vec2(0.12 * s, 0.84 * s)),
+        s * 0.04,
+        col,
+    );
+}
+
+fn ic_repeat(p: &Painter, c: Pos2, s: f32, col: Color32) {
+    let w = s * 0.46;
+    let h = s * 0.28;
+    let st = Stroke::new(s * 0.09 + 0.4, col);
+    let ah = s * 0.15;
+    p.add(Shape::line(vec![pos2(c.x - w, c.y), pos2(c.x - w, c.y - h), pos2(c.x + w - ah, c.y - h)], st));
+    p.add(Shape::convex_polygon(
+        vec![pos2(c.x + w, c.y - h), pos2(c.x + w - ah * 1.6, c.y - h - ah), pos2(c.x + w - ah * 1.6, c.y - h + ah)],
+        col,
+        Stroke::NONE,
+    ));
+    p.add(Shape::line(vec![pos2(c.x + w, c.y), pos2(c.x + w, c.y + h), pos2(c.x - w + ah, c.y + h)], st));
+    p.add(Shape::convex_polygon(
+        vec![pos2(c.x - w, c.y + h), pos2(c.x - w + ah * 1.6, c.y + h - ah), pos2(c.x - w + ah * 1.6, c.y + h + ah)],
+        col,
+        Stroke::NONE,
+    ));
+}
+
+fn ic_heart(p: &Painter, c: Pos2, s: f32, col: Color32, filled: bool) {
+    let r = s * 0.26;
+    let l = pos2(c.x - r * 0.88, c.y - r * 0.45);
+    let ri = pos2(c.x + r * 0.88, c.y - r * 0.45);
+    let bot = pos2(c.x, c.y + s * 0.40);
+    if filled {
+        p.circle_filled(l, r, col);
+        p.circle_filled(ri, r, col);
+        let tri = vec![
+            pos2(l.x - r * 0.82, l.y + r * 0.56),
+            pos2(ri.x + r * 0.82, ri.y + r * 0.56),
+            bot,
+        ];
+        p.add(Shape::convex_polygon(tri, col, Stroke::NONE));
+        let mid = vec![l, ri, bot];
+        p.add(Shape::convex_polygon(mid, col, Stroke::NONE));
+    } else {
+        let mut pts = Vec::with_capacity(28);
+        pts.push(bot);
+        for i in 0..=12 {
+            let ang = std::f32::consts::FRAC_PI_4 * 3.0 + (i as f32 / 12.0) * (std::f32::consts::PI * 1.15);
+            pts.push(pos2(l.x + r * ang.cos(), l.y + r * ang.sin()));
+        }
+        for i in 0..=12 {
+            let ang = -std::f32::consts::PI * 0.90 + (i as f32 / 12.0) * (std::f32::consts::PI * 1.15);
+            pts.push(pos2(ri.x + r * ang.cos(), ri.y + r * ang.sin()));
+        }
+        p.add(Shape::closed_line(pts, Stroke::new((s * 0.085).max(1.4), col)));
+    }
+}
+
+fn ic_sparkle(p: &Painter, c: Pos2, s: f32, col: Color32, filled: bool) {
+    let pts: Vec<Pos2> = (0..8)
+        .map(|i| {
+            let r = if i % 2 == 0 { s * 0.5 } else { s * 0.14 };
+            let ang = (i as f32 * 45.0 - 90.0).to_radians();
+            pos2(c.x + r * ang.cos(), c.y + r * ang.sin())
+        })
+        .collect();
+    if filled {
+        fan(p, c, &pts, col);
+    }
+    p.add(Shape::closed_line(pts, Stroke::new(1.4_f32, col)));
+}
+
+fn ic_volume(p: &Painter, c: Pos2, s: f32, col: Color32, vol: f32, muted: bool) {
+    p.rect_filled(
+        Rect::from_min_max(pos2(c.x - 0.5 * s, c.y - 0.17 * s), pos2(c.x - 0.24 * s, c.y + 0.17 * s)),
+        1.5,
+        col,
+    );
+    p.add(Shape::convex_polygon(
+        vec![pos2(c.x - 0.26 * s, c.y - 0.17 * s), pos2(c.x, c.y - 0.42 * s), pos2(c.x, c.y + 0.42 * s), pos2(c.x - 0.26 * s, c.y + 0.17 * s)],
+        col,
+        Stroke::NONE,
+    ));
+    let st = Stroke::new(s * 0.075 + 0.5, col);
+    if muted || vol <= 0.0 {
+        p.line_segment([pos2(c.x + 0.14 * s, c.y - 0.2 * s), pos2(c.x + 0.46 * s, c.y + 0.2 * s)], st);
+        p.line_segment([pos2(c.x + 0.14 * s, c.y + 0.2 * s), pos2(c.x + 0.46 * s, c.y - 0.2 * s)], st);
+    } else {
+        let ctr = pos2(c.x + 0.02 * s, c.y);
+        arc(p, ctr, 0.24 * s, -48.0, 48.0, st);
+        if vol > 0.35 {
+            arc(p, ctr, 0.44 * s, -48.0, 48.0, st);
+        }
+    }
+}
+
+fn ic_home(p: &Painter, c: Pos2, s: f32, col: Color32) {
+    let pts = vec![
+        pos2(c.x, c.y - 0.48 * s),
+        pos2(c.x + 0.5 * s, c.y - 0.04 * s),
+        pos2(c.x + 0.34 * s, c.y - 0.04 * s),
+        pos2(c.x + 0.34 * s, c.y + 0.44 * s),
+        pos2(c.x + 0.10 * s, c.y + 0.44 * s),
+        pos2(c.x + 0.10 * s, c.y + 0.16 * s),
+        pos2(c.x - 0.10 * s, c.y + 0.16 * s),
+        pos2(c.x - 0.10 * s, c.y + 0.44 * s),
+        pos2(c.x - 0.34 * s, c.y + 0.44 * s),
+        pos2(c.x - 0.34 * s, c.y - 0.04 * s),
+        pos2(c.x - 0.5 * s, c.y - 0.04 * s),
+    ];
+    p.add(Shape::closed_line(pts, Stroke::new(s * 0.08 + 0.5, col)));
+}
+
+fn ic_search(p: &Painter, c: Pos2, s: f32, col: Color32) {
+    let st = Stroke::new(s * 0.09 + 0.4, col);
+    p.circle_stroke(pos2(c.x - 0.08 * s, c.y - 0.08 * s), 0.30 * s, st);
+    p.line_segment([pos2(c.x + 0.14 * s, c.y + 0.14 * s), pos2(c.x + 0.44 * s, c.y + 0.44 * s)], st);
+}
+
+fn ic_eq(p: &Painter, c: Pos2, time: f64, col: Color32) {
+    for i in 0..3 {
+        let h = 6.0 + 11.0 * (0.5 + 0.5 * ((time * 5.5) as f32 + i as f32 * 1.9).sin());
+        let x = c.x + (i as f32 - 1.0) * 6.0;
+        p.rect_filled(Rect::from_min_max(pos2(x - 1.7, c.y + 8.0 - h), pos2(x + 1.7, c.y + 8.0)), 1.5, col);
+    }
+}
+
+// ───────────────────────────── Widgets ─────────────────────────────
+fn icon_btn(ui: &mut egui::Ui, center: Pos2, size: f32, key: &str, f: impl FnOnce(&Painter, Pos2, f32)) -> egui::Response {
+    let rect = Rect::from_center_size(center, Vec2::splat(size));
+    let r = click(ui, rect, key);
+    let t = hov(ui, &r);
+    f(ui.painter(), center, t);
+    r
+}
+
+/// Filled pill button placed absolutely, right edge at `right`. Returns (response, left edge).
+fn pill_abs(ui: &mut egui::Ui, right: f32, cy: f32, label: &str, filled: bool, play: bool) -> (egui::Response, f32) {
+    let p = ui.painter().clone();
+    let fg = if filled { INK } else { TEXT };
+    let g = p.layout_no_wrap(a(label), FontId::proportional(15.0), fg);
+    let gs = g.size();
+    let iw = if play { 26.0 } else { 0.0 };
+    let (w, h) = (gs.x + 44.0 + iw, 44.0);
+    let rect = Rect::from_min_size(pos2(right - w, cy - h / 2.0), vec2(w, h));
+    let resp = click(ui, rect, ("pill", label));
+    let t = hov(ui, &resp);
+    let rv = rect.expand(1.5 * t);
+    if filled {
+        p.add(Shadow { offset: vec2(0.0, 6.0), blur: 18.0, spread: 0.0, color: GOLD.gamma_multiply(0.30 * t) }.as_shape(rv, Rounding::same(h / 2.0)));
+        p.rect_filled(rv, h / 2.0, mix(GOLD, GOLD_HI, t));
+    } else {
+        p.rect_filled(rv, h / 2.0, Color32::from_white_alpha((14.0 + 18.0 * t) as u8));
+        p.rect_stroke(rv, h / 2.0, Stroke::new(1.0_f32, Color32::from_white_alpha(46)));
+    }
+    let mut xr = rect.right() - 22.0;
+    if play {
+        ic_play(&p, pos2(xr - 7.0, cy), 14.0, fg);
+        xr -= 26.0;
+    }
+    p.galley(pos2(xr - gs.x, cy - gs.y / 2.0), g, fg);
+    (resp, rect.left())
+}
+
+/// Top-bar navigation item.
+fn nav_item(ui: &mut egui::Ui, right: f32, cy: f32, label: &str, active: bool) -> (egui::Response, f32) {
+    let p = ui.painter().clone();
+    let g = p.layout_no_wrap(a(label), FontId::proportional(15.0), TEXT);
+    let w = g.size().x + 32.0;
+    let rect = Rect::from_min_size(pos2(right - w, cy - 19.0), vec2(w, 38.0));
+    let resp = click(ui, rect, ("nav", label));
+    let t = hov(ui, &resp);
+    if active {
+        p.rect_filled(rect, 19.0, Color32::from_white_alpha(18));
+    } else {
+        p.rect_filled(rect, 19.0, Color32::from_white_alpha((12.0 * t) as u8));
+    }
+    let col = if active { TEXT } else { mix(MUTED, TEXT, t) };
+    txt(&p, rect.center(), Align2::CENTER_CENTER, label, 15.0, col, w);
+    (resp, rect.left())
+}
+
+/// Chip used for filters.
+fn chip(ui: &mut egui::Ui, label: &str, active: bool) -> egui::Response {
+    let p = ui.painter().clone();
+    let g = p.layout_no_wrap(a(label), FontId::proportional(14.0), TEXT);
+    let sz = g.size() + vec2(32.0, 16.0);
+    let (rect, _) = ui.allocate_exact_size(sz, Sense::hover());
+    let r = click(ui, rect, ("chip", label));
+    let t = hov(ui, &r);
+    let (bg, fg) = if active { (TEXT, Color32::from_rgb(16, 16, 18)) } else { (mix(CARD, CARD_HI, t), mix(MUTED, TEXT, t + 0.4)) };
+    p.rect_filled(rect, rect.height() / 2.0, bg);
+    txt(&p, rect.center(), Align2::CENTER_CENTER, label, 14.0, fg, sz.x);
+    r
+}
+
+struct BarOut {
+    live: Option<f32>,
+    released: bool,
+}
+
+/// LTR slider: fill grows from the left edge (standard media player direction).
+fn bar(ui: &mut egui::Ui, rect: Rect, key: &str, frac: f32) -> BarOut {
+    let id = ui.id().with(key);
+    let resp = ui.interact(rect, id, Sense::click_and_drag()).on_hover_cursor(CursorIcon::PointingHand);
+    let active = resp.hovered() || resp.dragged();
+    let t = ui.ctx().animate_bool_with_time(id.with("h"), active, 0.12);
+    let p = ui.painter();
+    let h = 4.0 + 2.0 * t;
+    let track = Rect::from_center_size(rect.center(), vec2(rect.width(), h));
+    p.rect_filled(track, h / 2.0, Color32::from_white_alpha(34));
+    let fx = track.left() + track.width() * frac.clamp(0.0, 1.0);
+    let fill = Rect::from_min_max(track.left_top(), pos2(fx, track.bottom()));
+    p.rect_filled(fill, h / 2.0, mix(TEXT, GOLD, t));
+    if t > 0.01 {
+        p.circle_filled(pos2(fx, track.center().y), 6.5 * t, TEXT);
+    }
+    let mut out = BarOut { live: None, released: false };
+    if resp.dragged() || resp.clicked() {
+        if let Some(pos) = resp.interact_pointer_pos() {
+            out.live = Some(((pos.x - track.left()) / track.width()).clamp(0.0, 1.0));
+        }
+    }
+    out.released = resp.drag_stopped() || resp.clicked();
+    out
+}
+
+fn toggle_row(ui: &mut egui::Ui, title: &str, desc: &str, val: &mut bool) -> bool {
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 82.0), Sense::hover());
+    let resp = click(ui, rect, ("toggle", title));
+    let t = hov(ui, &resp);
+    let p = ui.painter().clone();
+    p.rect_filled(rect, 18.0, mix(CARD, CARD_HI, t * 0.7));
+    txt(&p, pos2(rect.right() - 24.0, rect.center().y - 12.0), Align2::RIGHT_CENTER, title, 16.5, TEXT, rect.width() - 140.0);
+    txt(&p, pos2(rect.right() - 24.0, rect.center().y + 13.0), Align2::RIGHT_CENTER, desc, 13.0, MUTED, rect.width() - 140.0);
+    let on = ui.ctx().animate_bool_with_time(resp.id.with("on"), *val, 0.18);
+    let sw = Rect::from_center_size(pos2(rect.left() + 24.0 + 24.0, rect.center().y), vec2(48.0, 28.0));
+    p.rect_filled(sw, 14.0, mix(Color32::from_rgb(58, 58, 66), GOLD, on));
+    let kx = sw.right() - 14.0 + (sw.left() + 14.0 - (sw.right() - 14.0)) * on;
+    p.circle_filled(pos2(kx, sw.center().y), 10.0, if on > 0.5 { INK } else { TEXT });
+    if resp.clicked() {
+        *val = !*val;
+        return true;
+    }
+    false
+}
+
+fn cols_for(avail: f32, min_w: f32, gap: f32, max_cols: usize) -> usize {
+    (((avail + gap) / (min_w + gap)).floor() as usize).clamp(1, max_cols)
+}
+
+/// Lay out `count` cells right-to-left. Returns one rect per cell.
+fn grid_rects(ui: &mut egui::Ui, count: usize, min_w: f32, gap: f32, max_cols: usize, hf: impl Fn(f32) -> f32) -> Vec<Rect> {
+    if count == 0 {
+        return vec![];
+    }
+    let avail = ui.available_width();
+    let cols = cols_for(avail, min_w, gap, max_cols);
+    let cw = (avail - gap * (cols as f32 - 1.0)) / cols as f32;
+    let ch = hf(cw);
+    let rows = (count + cols - 1) / cols;
+    let total = rows as f32 * ch + (rows as f32 - 1.0) * gap;
+    let (full, _) = ui.allocate_exact_size(vec2(avail, total), Sense::hover());
+    (0..count)
+        .map(|i| {
+            let (row, col) = (i / cols, i % cols);
+            Rect::from_min_size(
+                pos2(full.right() - (col as f32 + 1.0) * cw - col as f32 * gap, full.top() + row as f32 * (ch + gap)),
+                vec2(cw, ch),
+            )
+        })
+        .collect()
+}
+
+// ───────────────────────────── App ─────────────────────────────
+#[derive(Clone, PartialEq)]
+enum View {
+    Home,
+    Reciters,
+    Reciter(usize),
+    Podcasts,
+    Podcast(usize),
+    Liked,
+    Azkar,
+    Settings,
+    Search,
+}
+
+#[derive(Clone)]
+enum Track {
+    Surah { rec_idx: usize, num: usize },
+    PodcastEp { pod_idx: usize, ep_idx: usize, title: String },
+}
+
+enum Art<'a> {
+    Surah(usize),
+    Photo(&'a str, &'a str, bool),
+    Heart,
+}
+
+enum CardArt<'a> {
+    Surah(usize),
+    Photo(&'a str, &'a str),
+    Circle(&'a str, &'a str),
+}
+
+struct AdQuranApp {
+    view: View,
+    search: String,
+    active_rec: usize,
+    track: Option<Track>,
+    repeat: bool,
+    scrub: Option<f32>,
+    settings: AppSettings,
+    liked: Vec<LikedItem>,
+    images: ImageStore,
+    logo_tex: Option<egui::TextureHandle>,
+    audio: AudioEngine,
+    discord: discord::DiscordRpc,
+    updater: updater::Updater,
+    sleep_until: Option<std::time::Instant>,
+    azkar_evening: bool,
+    azkar_counts: HashMap<usize, u8>,
+    pod_eps: Arc<Mutex<HashMap<String, Vec<Episode>>>>,
+    pod_loading: Arc<Mutex<HashMap<String, bool>>>,
+}
+
+impl AdQuranApp {
+    fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        let mut fonts = FontDefinitions::default();
+        fonts.font_data.insert("ad_arabic".to_owned(), FontData::from_static(FONT_BYTES));
+        fonts.families.entry(FontFamily::Proportional).or_default().insert(0, "ad_arabic".to_owned());
+        fonts.families.entry(FontFamily::Monospace).or_default().insert(0, "ad_arabic".to_owned());
+        cc.egui_ctx.set_fonts(fonts);
+
+        let mut style = (*cc.egui_ctx.style()).clone();
+        let mut v = egui::Visuals::dark();
+        v.panel_fill = BG;
+        v.window_fill = SURFACE;
+        v.extreme_bg_color = CARD;
+        v.faint_bg_color = CARD;
+        v.selection.bg_fill = GOLD.gamma_multiply(0.35);
+        v.selection.stroke = Stroke::new(1.0_f32, GOLD);
+        v.window_rounding = Rounding::same(16.0);
+        v.menu_rounding = Rounding::same(12.0);
+        v.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, TEXT);
+        for w in [&mut v.widgets.inactive, &mut v.widgets.hovered, &mut v.widgets.active] {
+            w.rounding = Rounding::same(12.0);
+            w.bg_stroke = Stroke::NONE;
+        }
+        v.widgets.inactive.weak_bg_fill = CARD;
+        v.widgets.hovered.weak_bg_fill = CARD_HI;
+        v.widgets.active.weak_bg_fill = CARD_HI;
+        v.popup_shadow = Shadow { offset: vec2(0.0, 8.0), blur: 24.0, spread: 0.0, color: Color32::from_black_alpha(160) };
+        style.visuals = v;
+        style.spacing.scroll = egui::style::ScrollStyle::floating();
+        style.interaction.selectable_labels = false;
+        cc.egui_ctx.set_style(style);
+
+        let logo_tex = resvg::usvg::Tree::from_data(LOGO_SVG, &resvg::usvg::Options::default()).ok().and_then(|tree| {
+            let sz = tree.size();
+            let scale = 128.0 / sz.width().max(sz.height()).max(1.0);
+            let w = (sz.width() * scale).round().max(1.0) as u32;
+            let h = (sz.height() * scale).round().max(1.0) as u32;
+            let mut pixmap = resvg::tiny_skia::Pixmap::new(w, h)?;
+            let ts = resvg::tiny_skia::Transform::from_scale(scale, scale);
+            resvg::render(&tree, ts, &mut pixmap.as_mut());
+            Some(cc.egui_ctx.load_texture("ad_logo", egui::ColorImage::from_rgba_premultiplied([w as usize, h as usize], pixmap.data()), egui::TextureOptions::LINEAR))
+        });
+        let settings = load_settings();
+        let audio = AudioEngine::new(settings.enhance);
+        let active_rec = settings.last_rec_idx.min(RECITERS.len().saturating_sub(1));
+        Self {
+            view: View::Home,
+            search: String::new(),
+            active_rec,
+            track: None,
+            repeat: false,
+            scrub: None,
+            settings,
+            liked: load_liked(),
+            images: ImageStore::new(),
+            logo_tex,
+            audio,
+            discord: discord::DiscordRpc::new("1576038189687246965"),
+            updater: updater::Updater::check_in_background(),
+            sleep_until: None,
+            azkar_evening: false,
+            azkar_counts: HashMap::new(),
+            pod_eps: Arc::new(Mutex::new(HashMap::new())),
+            pod_loading: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    // ── playback ──
+    fn sync_discord(&self) {
+        if !self.settings.discord_rpc {
+            self.discord.clear();
+            return;
+        }
+        match &self.track {
+            Some(Track::Surah { rec_idx, num }) => {
+                let rec = &RECITERS[*rec_idx];
+                let img = if !rec.image.is_empty() { rec.image } else { surah_cover(*num) };
+                self.discord.update(format!("سورة {}", SURAHS[*num - 1]), rec.name.to_string(), img.to_string());
+            }
+            Some(Track::PodcastEp { pod_idx, title, .. }) => {
+                let p = &PODCASTS[*pod_idx];
+                self.discord.update(title.clone(), format!("{} · {}", p.speaker, p.title), p.cover.to_string());
+            }
+            None => self.discord.clear(),
+        }
+    }
+
+    fn play_surah(&mut self, rec_idx: usize, num: usize) {
+        self.active_rec = rec_idx;
+        let url = RECITERS[rec_idx].surah_url(num);
+        self.track = Some(Track::Surah { rec_idx, num });
+        self.scrub = None;
+        self.audio.play_url(url);
+        self.settings.last_rec_idx = rec_idx;
+        self.settings.last_surah = num;
+        save_settings(&self.settings);
+        self.sync_discord();
+    }
+
+    fn play_episode(&mut self, pod_idx: usize, ep_idx: usize) {
+        let id = PODCASTS[pod_idx].id;
+        let ep_opt = self.pod_eps.lock().ok().and_then(|m| m.get(id).and_then(|v| v.get(ep_idx).cloned()));
+        if let Some(ep) = ep_opt {
+            self.track = Some(Track::PodcastEp { pod_idx, ep_idx, title: ep.name });
+            self.scrub = None;
+            self.audio.play_url(ep.url);
+            self.sync_discord();
+        }
+    }
+
+    fn ensure_podcast_loaded(&self, ctx: &egui::Context, pod_idx: usize) {
+        let id = PODCASTS[pod_idx].id.to_string();
+        if self.pod_eps.lock().map(|m| m.contains_key(&id)).unwrap_or(false) {
+            return;
+        }
+        if self.pod_loading.lock().map(|m| *m.get(&id).unwrap_or(&false)).unwrap_or(false) {
+            return;
+        }
+        if let Ok(mut l) = self.pod_loading.lock() {
+            l.insert(id.clone(), true);
+        }
+        let eps_arc = self.pod_eps.clone();
+        let load_arc = self.pod_loading.clone();
+        let ctx_c = ctx.clone();
+        std::thread::spawn(move || {
+            let eps = fetch_podcast_episodes(&id);
+            if let Ok(mut m) = eps_arc.lock() {
+                m.insert(id.clone(), eps);
+            }
+            if let Ok(mut l) = load_arc.lock() {
+                l.insert(id, false);
+            }
+            ctx_c.request_repaint();
+        });
+    }
+
+    fn is_liked(&self, rec_id: u32, num: usize) -> bool {
+        self.liked.iter().any(|x| x.rec_id == rec_id && x.num == num)
+    }
+
+    fn toggle_like(&mut self, rec_idx: usize, num: usize) {
+        let rec = &RECITERS[rec_idx];
+        let url = rec.surah_url(num);
+        if let Some(pos) = self.liked.iter().position(|x| x.rec_id == rec.id && x.num == num) {
+            self.liked.remove(pos);
+            audio::remove_offline(&url);
+        } else {
+            self.liked.insert(0, LikedItem { rec_id: rec.id, rec_name: rec.name.to_string(), server: rec.server.to_string(), num });
+            audio::download_offline(url);
+        }
+        save_liked(&self.liked);
+    }
+
+    fn play_next(&mut self) {
+        let Some(t) = self.track.clone() else { return };
+        match t {
+            Track::Surah { rec_idx, num } => self.play_surah(rec_idx, (num % 114) + 1),
+            Track::PodcastEp { pod_idx, ep_idx, .. } => {
+                let id = PODCASTS[pod_idx].id;
+                let len = self.pod_eps.lock().ok().and_then(|m| m.get(id).map(|v| v.len())).unwrap_or(0);
+                if len > 0 {
+                    self.play_episode(pod_idx, (ep_idx + 1) % len);
+                }
+            }
+        }
+    }
+
+    fn play_prev(&mut self) {
+        let Some(t) = self.track.clone() else { return };
+        match t {
+            Track::Surah { rec_idx, num } => self.play_surah(rec_idx, if num > 1 { num - 1 } else { 114 }),
+            Track::PodcastEp { pod_idx, ep_idx, .. } => {
+                let id = PODCASTS[pod_idx].id;
+                let len = self.pod_eps.lock().ok().and_then(|m| m.get(id).map(|v| v.len())).unwrap_or(0);
+                if len > 0 {
+                    self.play_episode(pod_idx, if ep_idx > 0 { ep_idx - 1 } else { len - 1 });
+                }
+            }
+        }
+    }
+
+    fn is_playing_surah(&self, rec: usize, n: usize) -> bool {
+        matches!(self.track, Some(Track::Surah { rec_idx, num }) if rec_idx == rec && num == n)
+    }
+
+    fn is_playing_ep(&self, pod: usize, ep: usize) -> bool {
+        matches!(self.track, Some(Track::PodcastEp { pod_idx, ep_idx, .. }) if pod_idx == pod && ep_idx == ep)
+    }
+
+    fn view_key(&self) -> String {
+        match &self.view {
+            View::Home => "home".into(),
+            View::Reciters => "reciters".into(),
+            View::Reciter(i) => format!("rec{i}"),
+            View::Podcasts => "pods".into(),
+            View::Podcast(i) => format!("pod{i}"),
+            View::Liked => "liked".into(),
+            View::Settings => "settings".into(),
+            View::Search => "search".into(),
+            View::Azkar => "azkar".into(),
+        }
+    }
+
+    // ── art ──
+    /// Image (cover-cropped, fades in when loaded) with a calm placeholder.
+    fn image_box(&mut self, ui: &egui::Ui, rect: Rect, url: &str, r: f32, letter: &str) {
+        let ctx = ui.ctx().clone();
+        let p = ui.painter().clone();
+        p.rect_filled(rect, Rounding::same(r), mix(WINE, CARD_HI, 0.4));
+        let tex = self.images.get(&ctx, url).map(|t| (t.id(), t.size_vec2()));
+        let t = if url.is_empty() { 0.0 } else { ctx.animate_bool_with_time(Id::new(("imgfade", url)), tex.is_some(), 0.45) };
+        if let Some((tid, size)) = tex {
+            let ta = rect.width() / rect.height();
+            let ia = size.x / size.y;
+            let uv = if ia > ta {
+                let u = (1.0 - ta / ia) / 2.0;
+                Rect::from_min_max(pos2(u, 0.0), pos2(1.0 - u, 1.0))
+            } else {
+                let h_frac = ia / ta;
+                let v_top = (1.0 - h_frac) * 0.14;
+                Rect::from_min_max(pos2(0.0, v_top), pos2(1.0, v_top + h_frac))
+            };
+            egui::Image::new((tid, size))
+                .uv(uv)
+                .rounding(Rounding::same(r))
+                .tint(Color32::from_white_alpha((t * 255.0) as u8))
+                .paint_at(ui, rect);
+        }
+        if t < 1.0 {
+            let first: String = letter.chars().next().map(|c| c.to_string()).unwrap_or_default();
+            txt(&p, rect.center(), Align2::CENTER_CENTER, &first, (rect.width() * 0.4).max(12.0), GOLD.gamma_multiply(1.0 - t), 1e6);
+        }
+    }
+
+    fn cover_art(&mut self, ui: &egui::Ui, rect: Rect, num: usize, r: f32) {
+        self.image_box(ui, rect, surah_cover(num), r, SURAHS[num - 1]);
+        let p = ui.painter().clone();
+        rounded_grad(&p, rect, r, |q| {
+            let t = ((q.y - rect.top()) / rect.height()).clamp(0.0, 1.0);
+            Color32::from_black_alpha((72.0 + 138.0 * t) as u8)
+        });
+        let s = rect.width();
+        p.rect_stroke(rect.shrink(s * 0.06), Rounding::same((r - 3.0).max(2.0)), Stroke::new(1.0_f32, GOLD.gamma_multiply(0.6)));
+        let c = rect.center();
+        txt(&p, pos2(c.x, c.y - s * 0.13), Align2::CENTER_CENTER, &format!("سورة {}", num), (s * 0.085).clamp(10.0, 14.0), GOLD, s);
+        txt(&p, pos2(c.x, c.y + s * 0.045), Align2::CENTER_CENTER, SURAHS[num - 1], (s * 0.15).clamp(15.0, 32.0), TEXT, s * 0.82);
+    }
+
+    // ── composite components ──
+    /// A hero banner (home / reciter / podcast / liked). Returns the index of the clicked action.
+    #[allow(clippy::too_many_arguments)]
+    fn banner(&mut self, ui: &mut egui::Ui, h: f32, art: Art, kicker: &str, title: &str, sub: &str, tint: Color32, actions: &[(&str, bool, bool)]) -> Option<usize> {
+        let w = ui.available_width();
+        let (rect, _) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
+        let p = ui.painter().clone();
+        let r = 24.0;
+        p.rect_filled(rect, Rounding::same(r), CARD);
+        p.rect_stroke(rect, Rounding::same(r), Stroke::new(1.0_f32, Color32::from_white_alpha(18)));
+
+        // Cinematic Ayah quote card on the left side of Surah Al-Kahf hero
+        if matches!(art, Art::Surah(18)) && rect.width() > 940.0 {
+            let qrect = Rect::from_min_size(pos2(rect.left() + 28.0, rect.center().y - 46.0), vec2(320.0, 92.0));
+            p.rect_filled(qrect, 14.0, Color32::from_rgba_unmultiplied(0, 0, 0, 95));
+            p.rect_stroke(qrect, 14.0, Stroke::new(1.0_f32, Color32::from_white_alpha(18)));
+            p.rect_filled(Rect::from_min_size(pos2(qrect.right() - 4.0, qrect.top() + 18.0), vec2(3.0, qrect.height() - 36.0)), 2.0, GOLD);
+            txt(&p, pos2(qrect.right() - 18.0, qrect.center().y - 14.0), Align2::RIGHT_CENTER, "إِنَّهُمْ فِتْيَةٌ آمَنُوا بِرَبِّهِمْ وَزِدْنَاهُمْ هُدًى", 14.5, TEXT, 285.0);
+            txt(&p, pos2(qrect.right() - 18.0, qrect.center().y + 18.0), Align2::RIGHT_CENTER, "سورة الكهف · مكية · 110 آية", 12.0, GOLD_HI, 285.0);
+        }
+
+        // art
+        let sz = h - 56.0;
+        let art_rect = Rect::from_min_size(pos2(rect.right() - 28.0 - sz, rect.top() + 28.0), Vec2::splat(sz));
+        let circle = matches!(art, Art::Photo(_, _, true));
+        let ar_r = if circle { sz / 2.0 } else { 16.0 };
+        p.add(Shadow { offset: vec2(0.0, 14.0), blur: 34.0, spread: 0.0, color: Color32::from_black_alpha(150) }.as_shape(art_rect, Rounding::same(ar_r)));
+        match art {
+            Art::Surah(n) => self.cover_art(ui, art_rect, n, ar_r),
+            Art::Photo(url, letter, _) => self.image_box(ui, art_rect, url, ar_r, letter),
+            Art::Heart => {
+                rounded_grad(&p, art_rect, ar_r, |q| mix(ROSE, WINE, ((q.y - art_rect.top()) / art_rect.height()).clamp(0.0, 1.0)));
+                ic_heart(&p, art_rect.center(), sz * 0.42, Color32::WHITE, true);
+            }
+        }
+
+        // text block
+        let xr = art_rect.left() - 32.0;
+        let max_w = (xr - rect.left() - 28.0).max(120.0);
+        let block_h = 20.0 + 52.0 + if sub.is_empty() { 0.0 } else { 28.0 } + if actions.is_empty() { 0.0 } else { 70.0 };
+        let mut y = rect.center().y - block_h / 2.0;
+        txt(&p, pos2(xr, y + 10.0), Align2::RIGHT_CENTER, kicker, 13.5, GOLD, max_w);
+        y += 20.0;
+        let tsize = if title.chars().count() > 24 { 26.0 } else { 36.0 };
+        txt(&p, pos2(xr, y + 26.0), Align2::RIGHT_CENTER, title, tsize, TEXT, max_w);
+        y += 52.0;
+        if !sub.is_empty() {
+            txt(&p, pos2(xr, y + 14.0), Align2::RIGHT_CENTER, sub, 14.0, MUTED, max_w);
+            y += 28.0;
+        }
+        let mut clicked = None;
+        if !actions.is_empty() {
+            let cy = y + 22.0 + 22.0;
+            let mut right = xr;
+            for (i, (label, filled, play)) in actions.iter().enumerate() {
+                let (resp, left) = pill_abs(ui, right, cy, label, *filled, *play);
+                if resp.clicked() {
+                    clicked = Some(i);
+                }
+                right = left - 12.0;
+            }
+        }
+        clicked
+    }
+
+    fn section(&mut self, ui: &mut egui::Ui, title: &str, more: Option<View>) {
+        ui.add_space(28.0);
+        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::hover());
+        let p = ui.painter().clone();
+        txt(&p, rect.right_center(), Align2::RIGHT_CENTER, title, 22.0, TEXT, rect.width() * 0.7);
+        if let Some(v) = more {
+            let r = Rect::from_min_size(rect.left_top(), vec2(100.0, rect.height()));
+            let resp = click(ui, r, ("more", title));
+            let t = hov(ui, &resp);
+            txt(&p, r.left_center(), Align2::LEFT_CENTER, "عرض الكل", 13.5, mix(MUTED, GOLD, t), 100.0);
+            if resp.clicked() {
+                self.view = v;
+            }
+        }
+        ui.add_space(12.0);
+    }
+
+    /// Spotify-style media card. Returns true when clicked.
+    fn media_card(&mut self, ui: &mut egui::Ui, rect: Rect, key: (&str, usize), art: CardArt, title: &str, sub: &str, sub_col: Color32) -> bool {
+        let resp = click(ui, rect, key);
+        let t = hov(ui, &resp);
+        let p = ui.painter().clone();
+        let vis = rect.translate(vec2(0.0, -4.0 * t));
+        if t > 0.01 {
+            p.add(Shadow { offset: vec2(0.0, 12.0), blur: 26.0, spread: 0.0, color: Color32::from_black_alpha((130.0 * t) as u8) }.as_shape(vis, Rounding::same(18.0)));
+        }
+        p.rect_filled(vis, 18.0, mix(CARD, CARD_HI, t));
+        let side = vis.width() - 24.0;
+        let art_rect = Rect::from_min_size(vis.min + vec2(12.0, 12.0), Vec2::splat(side));
+        let centered = matches!(art, CardArt::Circle(_, _));
+        match art {
+            CardArt::Surah(n) => self.cover_art(ui, art_rect, n, 13.0),
+            CardArt::Photo(url, letter) => self.image_box(ui, art_rect, url, 13.0, letter),
+            CardArt::Circle(url, letter) => {
+                self.image_box(ui, art_rect, url, side / 2.0, letter);
+                p.circle_stroke(art_rect.center(), side / 2.0 + 3.0, Stroke::new(2.0_f32, GOLD.gamma_multiply(t)));
+            }
+        }
+        if !centered {
+            let c = pos2(art_rect.left() + 12.0 + 21.0, art_rect.bottom() - 12.0 - 21.0 + (1.0 - t) * 10.0);
+            p.add(Shadow { offset: vec2(0.0, 4.0), blur: 12.0, spread: 0.0, color: Color32::from_black_alpha((110.0 * t) as u8) }.as_shape(Rect::from_center_size(c, Vec2::splat(42.0)), Rounding::same(21.0)));
+            p.circle_filled(c, 21.0, GOLD.gamma_multiply(t));
+            ic_play(&p, c, 17.0, INK.gamma_multiply(t));
+        }
+        let (x, al) = if centered { (vis.center().x, Align2::CENTER_CENTER) } else { (vis.right() - 14.0, Align2::RIGHT_CENTER) };
+        let tw = vis.width() - 28.0;
+        txt(&p, pos2(x, art_rect.bottom() + 22.0), al, title, 15.0, TEXT, tw);
+        txt(&p, pos2(x, art_rect.bottom() + 43.0), al, sub, 12.5, sub_col, tw);
+        resp.clicked()
+    }
+
+    /// Track row for lists. Returns (row_clicked, heart_clicked).
+    #[allow(clippy::too_many_arguments)]
+    fn list_row(&mut self, ui: &mut egui::Ui, key: (&str, usize), num: Option<usize>, title: &str, sub: &str, playing: bool, heart: Option<bool>) -> (bool, bool) {
+        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 62.0), Sense::hover());
+        let row = click(ui, rect, key);
+        let t = hov(ui, &row);
+        let cy = rect.center().y;
+        let mut heart_clicked = false;
+        let hrect = Rect::from_center_size(pos2(rect.left() + 36.0, cy), Vec2::splat(42.0));
+        let hr = if heart.is_some() { Some(click(ui, hrect, (key.0, key.1 + 100_000))) } else { None };
+        if ui.is_rect_visible(rect) {
+            let p = ui.painter().clone();
+            let bg = if playing { GOLD.gamma_multiply(0.10) } else { Color32::from_white_alpha((12.0 * t) as u8) };
+            p.rect_filled(rect, 14.0, bg);
+            let nx = rect.right() - 36.0;
+            if playing {
+                ic_eq(&p, pos2(nx, cy - 4.0), ui.input(|i| i.time), GOLD);
+            } else if let Some(n) = num {
+                txt(&p, pos2(nx, cy), Align2::CENTER_CENTER, &n.to_string(), 15.0, MUTED.gamma_multiply(1.0 - t), 40.0);
+                ic_play(&p, pos2(nx, cy), 14.0, TEXT.gamma_multiply(t));
+            }
+            let tx = rect.right() - 72.0;
+            let tc = if playing { GOLD } else { TEXT };
+            let maxw = rect.width() - 160.0;
+            if sub.is_empty() {
+                txt(&p, pos2(tx, cy), Align2::RIGHT_CENTER, title, 16.5, tc, maxw);
+            } else {
+                txt(&p, pos2(tx, cy - 10.0), Align2::RIGHT_CENTER, title, 16.5, tc, maxw);
+                txt(&p, pos2(tx, cy + 12.0), Align2::RIGHT_CENTER, sub, 12.5, MUTED, maxw);
+            }
+            if let (Some(liked), Some(hr)) = (heart, hr.as_ref()) {
+                let th = hov(ui, hr);
+                let s = 19.0 * (1.0 + 0.15 * th);
+                if liked {
+                    ic_heart(&p, hrect.center(), s, ROSE, true);
+                } else {
+                    ic_heart(&p, hrect.center(), s, MUTED.gamma_multiply(0.45 + 0.55 * t.max(th)), false);
+                }
+            }
+        }
+        if let Some(hr) = hr {
+            heart_clicked = hr.clicked();
+        }
+        (row.clicked() && !heart_clicked, heart_clicked)
+    }
+
+    /// Small info/next card used in the Now-Playing panel.
+    fn info_card(&self, ui: &mut egui::Ui, key: &str, label: &str, value: &str, play: bool) -> egui::Response {
+        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 72.0), Sense::hover());
+        let resp = if play { click(ui, rect, key) } else { ui.interact(rect, ui.id().with(key), Sense::hover()) };
+        let t = if play { hov(ui, &resp) } else { 0.0 };
+        let p = ui.painter().clone();
+        p.rect_filled(rect, 16.0, mix(CARD, CARD_HI, t));
+        txt(&p, pos2(rect.right() - 18.0, rect.center().y - 12.0), Align2::RIGHT_CENTER, label, 12.5, GOLD, rect.width() - 90.0);
+        txt(&p, pos2(rect.right() - 18.0, rect.center().y + 12.0), Align2::RIGHT_CENTER, value, 15.5, TEXT, rect.width() - 90.0);
+        if play {
+            let c = pos2(rect.left() + 34.0, rect.center().y);
+            p.circle_filled(c, 18.0, mix(Color32::from_white_alpha(20), GOLD, t));
+            ic_play(&p, c, 14.0, mix(TEXT, INK, t));
+        }
+        resp
+    }
+}
+
+// ───────────────────────────── Frame ─────────────────────────────
+impl eframe::App for AdQuranApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // Sleep timer check
+        if let Some(until) = self.sleep_until {
+            if std::time::Instant::now() >= until {
+                self.sleep_until = None;
+                if !self.audio.is_paused() {
+                    self.audio.toggle_pause();
+                    self.discord.clear();
+                }
+            } else {
+                ctx.request_repaint_after(std::time::Duration::from_secs(1));
+            }
+        }
+
+        // Keyboard shortcuts (when not typing in search box)
+        if !ctx.wants_keyboard_input() {
+            let (sp, left, right, up, down, mute) = ctx.input(|i| (
+                i.key_pressed(egui::Key::Space),
+                i.key_pressed(egui::Key::ArrowLeft),
+                i.key_pressed(egui::Key::ArrowRight),
+                i.key_pressed(egui::Key::ArrowUp),
+                i.key_pressed(egui::Key::ArrowDown),
+                i.key_pressed(egui::Key::M),
+            ));
+            if sp {
+                if self.track.is_none() {
+                    let s = self.settings.last_surah.clamp(1, 114);
+                    self.play_surah(self.active_rec, s);
+                } else {
+                    self.audio.toggle_pause();
+                }
+            }
+            if left || right {
+                let total = self.audio.total_secs() as f32;
+                if total > 0.0 {
+                    let cur = self.audio.elapsed_f32();
+                    let next = (cur + if right { 5.0 } else { -5.0 }).clamp(0.0, total);
+                    self.audio.seek_frac(next / total);
+                }
+            }
+            if up { self.audio.set_volume(self.audio.volume + 0.05); }
+            if down { self.audio.set_volume(self.audio.volume - 0.05); }
+            if mute { self.audio.toggle_mute(); }
+        }
+
+        // keep UI alive while audio is loading/playing, idle otherwise
+        let busy = self.track.is_some() && (self.audio.loading.load(Ordering::Relaxed) || !self.audio.is_paused());
+        if busy {
+            ctx.request_repaint_after(std::time::Duration::from_millis(120));
+            if self.audio.is_finished() {
+                if self.repeat {
+                    if let Some(t) = self.track.clone() {
+                        match t {
+                            Track::Surah { rec_idx, num } => self.play_surah(rec_idx, num),
+                            Track::PodcastEp { pod_idx, ep_idx, .. } => self.play_episode(pod_idx, ep_idx),
+                        }
+                    }
+                } else if self.settings.autoplay {
+                    self.play_next();
+                }
+            }
+        }
+
+        self.top_bar(ctx);
+        self.player_bar(ctx);
+        self.rail(ctx);
+        self.now_panel(ctx);
+
+        // Main content
+        egui::CentralPanel::default().frame(egui::Frame::none().fill(SURFACE).inner_margin(Margin { left: 30.0, right: 30.0, top: 4.0, bottom: 0.0 })).show(ctx, |ui| {
+            let full = ctx.available_rect();
+            let glow = Rect::from_min_size(full.min, vec2(full.width(), 360.0_f32.min(full.height())));
+            let p = ui.painter();
+            let (c0, c1) = (mix(SURFACE, WINE, 0.14), SURFACE);
+            let mut m = Mesh::default();
+            m.colored_vertex(glow.left_top(), c0);
+            m.colored_vertex(glow.right_top(), c0);
+            m.colored_vertex(glow.left_bottom(), c1);
+            m.colored_vertex(glow.right_bottom(), c1);
+            m.add_triangle(0, 1, 2);
+            m.add_triangle(1, 3, 2);
+            p.add(Shape::mesh(m));
+
+            // Subtle Islamic geometric star lattice behind ALL content, fading smoothly top-to-bottom
+            let pat_h = 460.0_f32.min(full.height());
+            let step = 56.0_f32;
+            let mut py = full.top() + 28.0;
+            while py < full.top() + pat_h {
+                let t = ((py - full.top()) / pat_h).clamp(0.0, 1.0);
+                let fade = (1.0 - t).powf(2.0);
+                let al = (7.0 * fade) as u8;
+                if al > 0 {
+                    let st = Stroke::new(1.0_f32, Color32::from_white_alpha(al));
+                    let mut px = full.right() - 28.0;
+                    while px > full.left() - step {
+                        star8(p, pos2(px, py), 13.0, st);
+                        px -= step;
+                    }
+                }
+                py += step;
+            }
+
+            let key = self.view_key();
+            // Auto-update banner (only shown when a newer GitHub Release exists)
+            let upd = self.updater.available.lock().ok().and_then(|g| g.clone());
+            if let Some(info) = upd {
+                let (urect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 44.0), Sense::hover());
+                let up = ui.painter().clone();
+                up.rect_filled(urect, 12.0, GOLD.gamma_multiply(0.18));
+                up.rect_stroke(urect, 12.0, Stroke::new(1.0_f32, GOLD.gamma_multiply(0.6)));
+                let is_dl = self.updater.downloading.load(Ordering::Relaxed);
+                let msg = if is_dl {
+                    format!("جاري تحميل التحديث {} وتثبيته تلقائياً...", info.version)
+                } else {
+                    format!("يوجد تحديث جديد ({}) متاح الآن لـ AD Quran", info.version)
+                };
+                txt(&up, pos2(urect.right() - 16.0, urect.center().y), Align2::RIGHT_CENTER, &msg, 13.5, TEXT, urect.width() - 160.0);
+                if !is_dl {
+                    let (ubtn, _) = pill_abs(ui, urect.left() + 120.0, urect.center().y, "تحديث الآن", true, false);
+                    if ubtn.clicked() {
+                        self.updater.start_silent_update(info.download_url);
+                    }
+                }
+                ui.add_space(8.0);
+            }
+            ui.push_id(key, |ui| {
+                egui::ScrollArea::vertical().scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).auto_shrink([false, false]).show(ui, |ui| {
+                    ui.add_space(6.0);
+                    match self.view.clone() {
+                        View::Home => self.ui_home(ui),
+                        View::Reciters => self.ui_reciters(ui),
+                        View::Reciter(idx) => self.ui_reciter(ui, idx),
+                        View::Podcasts => self.ui_podcasts(ui),
+                        View::Podcast(idx) => self.ui_podcast_detail(ui, ctx, idx),
+                        View::Liked => self.ui_liked(ui),
+                        View::Azkar => self.ui_azkar(ui),
+                        View::Settings => self.ui_settings(ui),
+                        View::Search => self.ui_search(ui),
+                    }
+                    ui.add_space(36.0);
+                });
+            });
+        });
+    }
+}
+
+// ───────────────────────────── Panels ─────────────────────────────
+impl AdQuranApp {
+    fn top_bar(&mut self, ctx: &egui::Context) {
+        egui::TopBottomPanel::top("topbar")
+            .exact_height(70.0)
+            .frame(egui::Frame::none().fill(BG).inner_margin(Margin::symmetric(24.0, 0.0)))
+            .show(ctx, |ui| {
+                let rect = ui.max_rect();
+                let p = ui.painter().clone();
+                let cy = rect.center().y;
+
+                // Frameless window drag & double-click to maximize on empty topbar space
+                let drag_resp = ui.interact(rect, ui.id().with("tb_drag"), Sense::click_and_drag());
+                if drag_resp.double_clicked() {
+                    let is_max = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!is_max));
+                } else if drag_resp.drag_started_by(egui::PointerButton::Primary) {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                }
+
+                // Custom window buttons (far left, RTL-friendly)
+                let btn_sz = vec2(36.0, 30.0);
+                let close_r = Rect::from_center_size(pos2(rect.left() + 18.0, cy), btn_sz);
+                let max_r = Rect::from_center_size(pos2(rect.left() + 58.0, cy), btn_sz);
+                let min_r = Rect::from_center_size(pos2(rect.left() + 98.0, cy), btn_sz);
+
+                let c_resp = click(ui, close_r, ("wb", 0));
+                let m_resp = click(ui, max_r, ("wb", 1));
+                let n_resp = click(ui, min_r, ("wb", 2));
+
+                let ct = hov(ui, &c_resp);
+                p.rect_filled(close_r, 8.0, Color32::from_rgba_unmultiplied(232, 17, 35, (230.0 * ct) as u8));
+                let cc = mix(MUTED, Color32::WHITE, ct);
+                p.line_segment([close_r.center() + vec2(-5.0, -5.0), close_r.center() + vec2(5.0, 5.0)], Stroke::new(1.5, cc));
+                p.line_segment([close_r.center() + vec2(5.0, -5.0), close_r.center() + vec2(-5.0, 5.0)], Stroke::new(1.5, cc));
+                if c_resp.clicked() { ctx.send_viewport_cmd(egui::ViewportCommand::Close); }
+
+                let mt = hov(ui, &m_resp);
+                p.rect_filled(max_r, 8.0, Color32::from_white_alpha((26.0 * mt) as u8));
+                p.rect_stroke(Rect::from_center_size(max_r.center(), Vec2::splat(10.0)), 1.5, Stroke::new(1.4, mix(MUTED, TEXT, mt)));
+                if m_resp.clicked() {
+                    let is_max = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!is_max));
+                }
+
+                let nt = hov(ui, &n_resp);
+                p.rect_filled(min_r, 8.0, Color32::from_white_alpha((26.0 * nt) as u8));
+                p.line_segment([min_r.center() + vec2(-5.5, 0.0), min_r.center() + vec2(5.5, 0.0)], Stroke::new(1.5, mix(MUTED, TEXT, nt)));
+                if n_resp.clicked() { ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true)); }
+
+                // Custom AD Quran logo
+                let emblem_r = Rect::from_center_size(pos2(rect.right() - 20.0, cy), Vec2::splat(40.0));
+                if let Some(tex) = &self.logo_tex {
+                    egui::Image::new((tex.id(), tex.size_vec2()))
+                        .fit_to_exact_size(emblem_r.size())
+                        .rounding(Rounding::same(10.0))
+                        .paint_at(ui, emblem_r);
+                }
+                let logo = txt(&p, pos2(emblem_r.left() - 10.0, cy), Align2::RIGHT_CENTER, "القرآن", 19.0, TEXT, 120.0);
+                let mut right = logo.left() - 32.0;
+
+                for (label, view, active) in [
+                    ("الرئيسية", View::Home, matches!(self.view, View::Home)),
+                    ("القراء", View::Reciters, matches!(self.view, View::Reciters | View::Reciter(_))),
+                    ("الإعدادات", View::Settings, matches!(self.view, View::Settings)),
+                ] {
+                    let (resp, left) = nav_item(ui, right, cy, label, active);
+                    if resp.clicked() {
+                        self.search.clear();
+                        self.view = view;
+                    }
+                    right = left - 6.0;
+                }
+
+                // search (shifted right of window buttons)
+                let sw = (rect.width() * 0.30).clamp(220.0, 400.0);
+                let srect = Rect::from_center_size(pos2(rect.left() + 132.0 + sw / 2.0, cy), vec2(sw, 42.0));
+                let focus_id = ui.id().with("search_box");
+                let focused = ui.memory(|m| m.has_focus(focus_id));
+                p.rect_filled(srect, 22.0, CARD);
+                p.rect_stroke(srect, 22.0, Stroke::new(1.0_f32, if focused { GOLD.gamma_multiply(0.8) } else { Color32::from_white_alpha(14) }));
+                ic_search(&p, pos2(srect.right() - 24.0, cy), 20.0, if focused { GOLD } else { MUTED });
+                let inner = Rect::from_min_max(pos2(srect.left() + 18.0, srect.top() + 6.0), pos2(srect.right() - 46.0, srect.bottom() - 6.0));
+                let resp = ui.put(
+                    inner,
+                    egui::TextEdit::singleline(&mut self.search)
+                        .id(focus_id)
+                        .frame(false)
+                        .font(FontId::proportional(15.0))
+                        .text_color(Color32::TRANSPARENT)
+                        .horizontal_align(Align::Max)
+                        .vertical_align(Align::Center)
+                        .hint_text(egui::RichText::new(a("ابحث عن قارئ أو سورة...")).color(MUTED))
+                        .desired_width(inner.width()),
+                );
+                if !self.search.is_empty() {
+                    txt(&p, pos2(inner.right(), cy), Align2::RIGHT_CENTER, &self.search, 15.0, TEXT, inner.width());
+                }
+                if resp.changed() {
+                    self.view = if self.search.trim().is_empty() { View::Home } else { View::Search };
+                }
+            });
+    }
+
+    fn rail(&mut self, ctx: &egui::Context) {
+        egui::SidePanel::right("rail")
+            .exact_width(86.0)
+            .frame(egui::Frame::none().fill(BG).inner_margin(Margin::symmetric(15.0, 8.0)))
+            .show(ctx, |ui| {
+                egui::ScrollArea::vertical().scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).auto_shrink([false, false]).show(ui, |ui| {
+                    ui.vertical_centered(|ui| {
+                        // Home + Favorites tiles
+                        for (i, (view, active)) in [(View::Home, matches!(self.view, View::Home)), (View::Liked, matches!(self.view, View::Liked))].into_iter().enumerate() {
+                            let (rect, resp) = ui.allocate_exact_size(Vec2::splat(52.0), Sense::click());
+                            let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+                            let t = hov(ui, &resp);
+                            let p = ui.painter();
+                            let bg = if active { GOLD.gamma_multiply(0.18) } else { mix(CARD, CARD_HI, t) };
+                            p.rect_filled(rect, 17.0, bg);
+                            let col = if active { GOLD } else { mix(MUTED, TEXT, t) };
+                            if i == 0 {
+                                ic_home(p, rect.center(), 24.0, col);
+                            } else {
+                                ic_heart(p, rect.center(), 22.0, if active { ROSE } else { col }, active);
+                            }
+                            if resp.clicked() {
+                                self.search.clear();
+                                self.view = view;
+                            }
+                            ui.add_space(6.0);
+                        }
+                        ui.add_space(6.0);
+                        let (line, _) = ui.allocate_exact_size(vec2(30.0, 1.0), Sense::hover());
+                        ui.painter().rect_filled(line, 0.0, Color32::from_white_alpha(20));
+                        ui.add_space(12.0);
+
+                        for idx in 0..RECITERS.len() {
+                            let (name, img) = (RECITERS[idx].name, RECITERS[idx].image);
+                            if img.is_empty() {
+                                continue;
+                            }
+                            let (slot, resp) = ui.allocate_exact_size(Vec2::splat(54.0), Sense::click());
+                            let resp = resp.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(a(name));
+                            let t = hov(ui, &resp);
+                            let active = self.view == View::Reciter(idx);
+                            let rect = Rect::from_center_size(slot.center(), Vec2::splat(46.0 * (1.0 + 0.09 * t)));
+                            self.image_box(ui, rect, img, rect.width() / 2.0, name);
+                            if active {
+                                ui.painter().circle_stroke(rect.center(), rect.width() / 2.0 + 3.0, Stroke::new(2.0_f32, GOLD));
+                            }
+                            if resp.clicked() {
+                                self.active_rec = idx;
+                                self.search.clear();
+                                self.view = View::Reciter(idx);
+                            }
+                            ui.add_space(6.0);
+                        }
+                    });
+                });
+            });
+    }
+
+    fn now_panel(&mut self, ctx: &egui::Context) {
+        let Some(track) = self.track.clone() else { return };
+        if ctx.screen_rect().width() < 1100.0 {
+            return;
+        }
+        egui::SidePanel::left("now_panel")
+            .exact_width(330.0)
+            .frame(egui::Frame::none().fill(BG).inner_margin(Margin::symmetric(22.0, 10.0)))
+            .show(ctx, |ui| {
+                let w = ui.available_width();
+                let (hr, _) = ui.allocate_exact_size(vec2(w, 30.0), Sense::hover());
+                txt(&ui.painter().clone(), hr.right_center(), Align2::RIGHT_CENTER, "يُشغَّل الآن", 14.0, MUTED, w);
+                ui.add_space(8.0);
+                let (art_rect, _) = ui.allocate_exact_size(Vec2::splat(w), Sense::hover());
+                ui.painter().add(Shadow { offset: vec2(0.0, 16.0), blur: 36.0, spread: 0.0, color: Color32::from_black_alpha(160) }.as_shape(art_rect, Rounding::same(22.0)));
+                match &track {
+                    Track::Surah { num, .. } => self.cover_art(ui, art_rect, *num, 22.0),
+                    Track::PodcastEp { pod_idx, .. } => self.image_box(ui, art_rect, PODCASTS[*pod_idx].cover, 22.0, PODCASTS[*pod_idx].title),
+                }
+                ui.add_space(20.0);
+                let (title, sub) = match &track {
+                    Track::Surah { rec_idx, num } => (format!("سورة {}", SURAHS[*num - 1]), RECITERS[*rec_idx].name.to_string()),
+                    Track::PodcastEp { pod_idx, title, .. } => (title.clone(), PODCASTS[*pod_idx].speaker.to_string()),
+                };
+                let (r1, _) = ui.allocate_exact_size(vec2(w, 36.0), Sense::hover());
+                txt(&ui.painter().clone(), r1.right_center(), Align2::RIGHT_CENTER, &title, 25.0, TEXT, w);
+                let (r2, _) = ui.allocate_exact_size(vec2(w, 26.0), Sense::hover());
+                txt(&ui.painter().clone(), r2.right_center(), Align2::RIGHT_CENTER, &sub, 14.5, MUTED, w);
+                ui.add_space(18.0);
+
+                match track {
+                    Track::Surah { rec_idx, num } => {
+                        self.info_card(ui, "np_info", "بيانات التلاوة", RECITERS[rec_idx].riwayah, false);
+                        ui.add_space(10.0);
+                        let next = (num % 114) + 1;
+                        if self.info_card(ui, "np_next", "التالي في القائمة", &format!("سورة {}", SURAHS[next - 1]), true).clicked() {
+                            self.play_surah(rec_idx, next);
+                        }
+                    }
+                    Track::PodcastEp { pod_idx, .. } => {
+                        self.info_card(ui, "np_info", "السلسلة", PODCASTS[pod_idx].title, false);
+                        ui.add_space(10.0);
+                        if self.info_card(ui, "np_next", "الحلقة التالية", "تشغيل الحلقة التالية", true).clicked() {
+                            self.play_next();
+                        }
+                    }
+                }
+            });
+    }
+
+    fn player_bar(&mut self, ctx: &egui::Context) {
+        egui::TopBottomPanel::bottom("player")
+            .exact_height(98.0)
+            .frame(egui::Frame::none().fill(BG).inner_margin(Margin::symmetric(24.0, 0.0)))
+            .show(ctx, |ui| {
+                let rect = ui.max_rect();
+                let p = ui.painter().clone();
+                p.line_segment(
+                    [pos2(rect.left() - 24.0, rect.top()), pos2(rect.right() + 24.0, rect.top())],
+                    Stroke::new(1.0_f32, Color32::from_white_alpha(12)),
+                );
+                let cy = rect.center().y;
+
+                // ── right: track info ──
+                let (title, sub, art_url, like_key) = match &self.track {
+                    Some(Track::Surah { rec_idx, num }) => (format!("سورة {}", SURAHS[*num - 1]), RECITERS[*rec_idx].name.to_string(), RECITERS[*rec_idx].image, Some((*rec_idx, *num))),
+                    Some(Track::PodcastEp { pod_idx, title, .. }) => (title.clone(), PODCASTS[*pod_idx].speaker.to_string(), PODCASTS[*pod_idx].cover, None),
+                    None => ("اختر سورة للاستماع".to_string(), "ابدأ بأي قارئ من القائمة".to_string(), RECITERS[0].image, None),
+                };
+                let art = Rect::from_center_size(pos2(rect.right() - 30.0, cy), Vec2::splat(62.0));
+                self.image_box(ui, art, art_url, 14.0, &sub);
+                let xr = art.left() - 16.0;
+                let tr = txt(&p, pos2(xr, cy - 11.0), Align2::RIGHT_CENTER, &title, 15.5, TEXT, 200.0);
+                txt(&p, pos2(xr, cy + 11.0), Align2::RIGHT_CENTER, &sub, 12.5, MUTED, 200.0);
+                if let Some((ri, n)) = like_key {
+                    let liked = self.is_liked(RECITERS[ri].id, n);
+                    let r = icon_btn(ui, pos2(tr.left() - 22.0, cy - 11.0), 34.0, "pl_heart", |p, c, t| {
+                        if liked {
+                            ic_heart(p, c, 18.0 * (1.0 + 0.12 * t), ROSE, true);
+                        } else {
+                            ic_heart(p, c, 18.0 * (1.0 + 0.12 * t), mix(MUTED, TEXT, t), false);
+                        }
+                    });
+                    if r.clicked() {
+                        self.toggle_like(ri, n);
+                    }
+                }
+
+                // ── center: controls + progress ──
+                let cw = (rect.width() - 600.0).clamp(300.0, 560.0);
+                let cx = rect.center().x;
+                let cy1 = rect.top() + 33.0;
+                let playing = self.track.is_some() && !self.audio.is_paused();
+                let loading = self.audio.loading.load(Ordering::Relaxed);
+
+                let r = icon_btn(ui, pos2(cx - 112.0, cy1), 36.0, "pl_rep", |p, c, t| {
+                    let col = if self.repeat { GOLD } else { mix(MUTED, TEXT, t) };
+                    ic_repeat(p, c, 20.0, col);
+                });
+                if r.clicked() {
+                    self.repeat = !self.repeat;
+                }
+                let r = icon_btn(ui, pos2(cx - 58.0, cy1), 38.0, "pl_prev", |p, c, t| ic_skip(p, c, 18.0, mix(Color32::from_rgb(200, 200, 205), Color32::WHITE, t), false));
+                if r.clicked() {
+                    self.play_prev();
+                }
+
+                // play button
+                let prect = Rect::from_center_size(pos2(cx, cy1), Vec2::splat(46.0));
+                let presp = click(ui, prect, "pl_play");
+                let pt = hov(ui, &presp);
+                p.add(Shadow { offset: vec2(0.0, 4.0), blur: 14.0, spread: 0.0, color: GOLD.gamma_multiply(0.25 * pt) }.as_shape(prect, Rounding::same(23.0)));
+                p.circle_filled(pos2(cx, cy1), 23.0 * (1.0 + 0.05 * pt), mix(TEXT, GOLD_HI, pt));
+                if loading {
+                    let t0 = ui.input(|i| i.time) as f32 * 5.0;
+                    let dark = Color32::from_rgb(16, 16, 18);
+                    arc(&p, pos2(cx, cy1), 9.0, t0.to_degrees(), t0.to_degrees() + 250.0, Stroke::new(2.6_f32, dark));
+                } else if playing {
+                    ic_pause(&p, pos2(cx, cy1), 18.0, Color32::from_rgb(16, 16, 18));
+                } else {
+                    ic_play(&p, pos2(cx + 1.0, cy1), 18.0, Color32::from_rgb(16, 16, 18));
+                }
+                if presp.clicked() {
+                    if self.track.is_none() {
+                        self.play_surah(self.active_rec, 18);
+                    } else {
+                        self.audio.toggle_pause();
+                    }
+                }
+
+                let r = icon_btn(ui, pos2(cx + 58.0, cy1), 38.0, "pl_next", |p, c, t| ic_skip(p, c, 18.0, mix(Color32::from_rgb(200, 200, 205), Color32::WHITE, t), true));
+                if r.clicked() {
+                    self.play_next();
+                }
+                let enh = self.settings.enhance;
+                let r = icon_btn(ui, pos2(cx + 112.0, cy1), 36.0, "pl_enh", |p, c, t| {
+                    ic_sparkle(p, c, 19.0, if enh { GOLD } else { mix(MUTED, TEXT, t) }, enh);
+                });
+                let r = r.on_hover_text(a(if enh { "تنقية الصوت: مفعّلة" } else { "تنقية الصوت: متوقفة" }));
+                if r.clicked() {
+                    self.settings.enhance = !self.settings.enhance;
+                    self.audio.enhance.store(self.settings.enhance, Ordering::SeqCst);
+                    save_settings(&self.settings);
+                }
+
+                // progress
+                let cy2 = rect.bottom() - 24.0;
+                let total = self.audio.total_secs();
+                let el = self.audio.elapsed_f32();
+                let real = if total > 0 { (el / total as f32).clamp(0.0, 1.0) } else { 0.0 };
+                let shown = self.scrub.unwrap_or(real);
+                let shown_secs = if total > 0 { (shown * total as f32) as u64 } else { el as u64 };
+                txt(&p, pos2(cx + cw / 2.0, cy2), Align2::RIGHT_CENTER, &fmt_time(shown_secs), 12.0, MUTED, 50.0);
+                txt(&p, pos2(cx - cw / 2.0, cy2), Align2::LEFT_CENTER, &if total > 0 { fmt_time(total) } else { "--:--".into() }, 12.0, MUTED, 50.0);
+                let brect = Rect::from_min_max(pos2(cx - cw / 2.0 + 50.0, cy2 - 9.0), pos2(cx + cw / 2.0 - 50.0, cy2 + 9.0));
+                let out = bar(ui, brect, "prog", shown);
+                if let Some(f) = out.live {
+                    self.scrub = Some(f);
+                }
+                if out.released {
+                    if let Some(f) = self.scrub.take() {
+                        self.audio.seek_frac(f);
+                    }
+                }
+
+                // ── left: volume ──
+                let vol_w = 112.0;
+                let vrect = Rect::from_min_size(pos2(rect.left() + 4.0, cy - 9.0), vec2(vol_w, 18.0));
+                let vfrac = if self.audio.muted { 0.0 } else { self.audio.volume };
+                let vout = bar(ui, vrect, "vol", vfrac);
+                if let Some(f) = vout.live {
+                    self.audio.muted = false;
+                    self.audio.set_volume(f);
+                }
+                let (muted, vol) = (self.audio.muted, self.audio.volume);
+                let r = icon_btn(ui, pos2(vrect.right() + 24.0, cy), 34.0, "pl_mute", |p, c, t| ic_volume(p, c, 20.0, mix(MUTED, TEXT, t), vol, muted));
+                if r.clicked() {
+                    self.audio.toggle_mute();
+                }
+            });
+    }
+}
+
+// ───────────────────────────── Pages ─────────────────────────────
+impl AdQuranApp {
+    fn ui_chips(&mut self, ui: &mut egui::Ui) {
+        let w = ui.available_width();
+        ui.allocate_ui_with_layout(vec2(w, 38.0), Layout::right_to_left(Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 10.0;
+            for (lbl, target) in [("الكل", View::Home), ("المصحف المرتل", View::Reciters), ("بودكاست وقصص", View::Podcasts), ("أذكار", View::Azkar), ("المفضلة", View::Liked)] {
+                let active = self.view == target;
+                if chip(ui, lbl, active).clicked() {
+                    self.search.clear();
+                    self.view = target;
+                }
+            }
+        });
+        ui.add_space(16.0);
+    }
+
+    fn ui_home(&mut self, ui: &mut egui::Ui) {
+        self.ui_chips(ui);
+
+        // Hero
+        let rec0 = &RECITERS[0];
+        let kicker = format!("تلاوة مختارة · {}", rec0.name);
+        if let Some(i) = self.banner(ui, 244.0, Art::Surah(18), &kicker, "سورة الكهف", "تلاوة خاشعة هادئة", WINE, &[("تشغيل", true, true), ("صفحة القارئ", false, false)]) {
+            if i == 0 {
+                self.play_surah(0, 18);
+            } else {
+                self.view = View::Reciter(0);
+            }
+        }
+
+        // Quick access
+        ui.add_space(18.0);
+        let rects = grid_rects(ui, 8, 230.0, 12.0, 4, |_| 66.0);
+        for (i, rect) in rects.iter().enumerate() {
+            let resp = click(ui, *rect, ("qt", i));
+            let t = hov(ui, &resp);
+            let p = ui.painter().clone();
+            p.rect_filled(*rect, 16.0, mix(CARD, CARD_HI, t));
+            let art = Rect::from_min_size(pos2(rect.right() - rect.height() + 7.0, rect.top() + 7.0), Vec2::splat(rect.height() - 14.0));
+            let title;
+            if i == 0 {
+                rounded_grad(&p, art, 11.0, |q| mix(ROSE, WINE, ((q.y - art.top()) / art.height()).clamp(0.0, 1.0)));
+                ic_heart(&p, art.center(), 22.0, Color32::WHITE, true);
+                title = "السور المفضلة";
+            } else {
+                let r = &RECITERS[i - 1];
+                self.image_box(ui, art, r.image, 11.0, r.name);
+                title = r.name;
+            }
+            txt(&p, pos2(art.left() - 14.0, rect.center().y), Align2::RIGHT_CENTER, title, 15.0, TEXT, rect.width() - 130.0);
+            let c = pos2(rect.left() + 30.0, rect.center().y);
+            p.circle_filled(c, 17.0, GOLD.gamma_multiply(t));
+            ic_play(&p, c, 14.0, INK.gamma_multiply(t));
+            if resp.clicked() {
+                if i == 0 {
+                    self.view = View::Liked;
+                } else {
+                    self.active_rec = i - 1;
+                    self.view = View::Reciter(i - 1);
+                }
+            }
+        }
+
+        // Picks
+        self.section(ui, "مختارات لك", None);
+        let picks = [(2usize, 0usize), (36, 1), (67, 2), (55, 3), (19, 4), (56, 5), (18, 0), (1, 2)];
+        let n = cols_for(ui.available_width(), 172.0, 16.0, 8).min(picks.len());
+        let rects = grid_rects(ui, n, 172.0, 16.0, 8, |cw| cw + 56.0);
+        for (i, rect) in rects.iter().enumerate() {
+            let (s_num, r_idx) = picks[i];
+            if self.media_card(ui, *rect, ("pick", i), CardArt::Surah(s_num), &format!("سورة {}", SURAHS[s_num - 1]), RECITERS[r_idx].name, MUTED) {
+                self.play_surah(r_idx, s_num);
+            }
+        }
+
+        // Reciters
+        self.section(ui, "أشهر القراء", Some(View::Reciters));
+        let n = cols_for(ui.available_width(), 172.0, 16.0, 8).min(RECITERS.len());
+        let rects = grid_rects(ui, n, 172.0, 16.0, 8, |cw| cw + 56.0);
+        for (i, rect) in rects.iter().enumerate() {
+            let r = &RECITERS[i];
+            if self.media_card(ui, *rect, ("rc", i), CardArt::Circle(r.image, r.name), r.name, "قارئ", MUTED) {
+                self.active_rec = i;
+                self.view = View::Reciter(i);
+            }
+        }
+
+        // Podcasts
+        self.section(ui, "بودكاست وقصص الصحابة والسيرة", Some(View::Podcasts));
+        let n = cols_for(ui.available_width(), 172.0, 16.0, 8).min(PODCASTS.len());
+        let rects = grid_rects(ui, n, 172.0, 16.0, 8, |cw| cw + 56.0);
+        for (i, rect) in rects.iter().enumerate() {
+            let pd = &PODCASTS[i];
+            if self.media_card(ui, *rect, ("pd", i), CardArt::Photo(pd.cover, pd.title), pd.title, &format!("{} حلقة", pd.count), GOLD) {
+                self.view = View::Podcast(i);
+            }
+        }
+    }
+
+    fn ui_reciters(&mut self, ui: &mut egui::Ui) {
+        self.ui_chips(ui);
+        self.title_row(ui, "القراء", &format!("{} قارئ", RECITERS.len()));
+        let rects = grid_rects(ui, RECITERS.len(), 172.0, 16.0, 8, |cw| cw + 56.0);
+        for (i, rect) in rects.iter().enumerate() {
+            let r = &RECITERS[i];
+            if self.media_card(ui, *rect, ("rcs", i), CardArt::Circle(r.image, r.name), r.name, r.riwayah, MUTED) {
+                self.active_rec = i;
+                self.view = View::Reciter(i);
+            }
+        }
+    }
+
+    fn title_row(&mut self, ui: &mut egui::Ui, title: &str, sub: &str) {
+        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 56.0), Sense::hover());
+        let p = ui.painter().clone();
+        txt(&p, pos2(rect.right(), rect.center().y - 8.0), Align2::RIGHT_CENTER, title, 30.0, TEXT, rect.width());
+        txt(&p, pos2(rect.right(), rect.center().y + 20.0), Align2::RIGHT_CENTER, sub, 13.5, MUTED, rect.width());
+        ui.add_space(16.0);
+    }
+
+    fn ui_reciter(&mut self, ui: &mut egui::Ui, idx: usize) {
+        let r = &RECITERS[idx];
+        let kicker = format!("{} · 114 سورة", r.riwayah);
+        let img = if r.image.is_empty() { surah_cover(1) } else { r.image };
+        if self.banner(ui, 232.0, Art::Photo(img, r.name, true), &kicker, r.name, "", WINE, &[("تشغيل من الفاتحة", true, true)]).is_some() {
+            self.play_surah(idx, 1);
+        }
+        ui.add_space(22.0);
+        for (i, name) in SURAHS.iter().enumerate() {
+            let num = i + 1;
+            let liked = self.is_liked(r.id, num);
+            let playing = self.is_playing_surah(idx, num);
+            let (go, heart) = self.list_row(ui, ("sr", num), Some(num), &format!("سورة {}", name), "", playing, Some(liked));
+            if go {
+                self.play_surah(idx, num);
+            }
+            if heart {
+                self.toggle_like(idx, num);
+            }
+        }
+    }
+
+    fn ui_podcasts(&mut self, ui: &mut egui::Ui) {
+        self.ui_chips(ui);
+        self.title_row(ui, "بودكاست وقصص", "دروس وقصص الصحابة والسيرة بلهجة مصرية");
+        let rects = grid_rects(ui, PODCASTS.len(), 190.0, 16.0, 6, |cw| cw + 56.0);
+        for (i, rect) in rects.iter().enumerate() {
+            let pd = &PODCASTS[i];
+            if self.media_card(ui, *rect, ("pds", i), CardArt::Photo(pd.cover, pd.title), pd.title, pd.speaker, MUTED) {
+                self.view = View::Podcast(i);
+            }
+        }
+    }
+
+    fn ui_podcast_detail(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, idx: usize) {
+        self.ensure_podcast_loaded(ctx, idx);
+        let pd = &PODCASTS[idx];
+        let kicker = format!("سلسلة صوتية · {}", pd.speaker);
+        let eps = self.pod_eps.lock().ok().and_then(|m| m.get(pd.id).cloned());
+        let has = eps.as_ref().map(|l| !l.is_empty()).unwrap_or(false);
+        let acts: &[(&str, bool, bool)] = if has { &[("تشغيل الحلقة الأولى", true, true)] } else { &[] };
+        if self.banner(ui, 232.0, Art::Photo(pd.cover, pd.title, false), &kicker, pd.title, &format!("{} حلقة", pd.count), WINE, acts).is_some() {
+            self.play_episode(idx, 0);
+        }
+        ui.add_space(22.0);
+        match eps {
+            None => {
+                let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 80.0), Sense::hover());
+                txt(&ui.painter().clone(), rect.center(), Align2::CENTER_CENTER, "جاري تحميل الحلقات...", 15.0, MUTED, rect.width());
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(300));
+            }
+            Some(list) if list.is_empty() => {
+                let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 80.0), Sense::hover());
+                txt(&ui.painter().clone(), rect.center(), Align2::CENTER_CENTER, "تعذر تحميل الحلقات، تأكد من الإنترنت.", 15.0, MUTED, rect.width());
+            }
+            Some(list) => {
+                for (i, ep) in list.iter().enumerate() {
+                    let playing = self.is_playing_ep(idx, i);
+                    let (go, _) = self.list_row(ui, ("ep", i), Some(i + 1), &ep.name, "", playing, None);
+                    if go {
+                        self.play_episode(idx, i);
+                    }
+                }
+            }
+        }
+    }
+
+    fn ui_liked(&mut self, ui: &mut egui::Ui) {
+        let count = format!("{} سورة", self.liked.len());
+        let first = self.liked.first().map(|x| (RECITERS.iter().position(|r| r.id == x.rec_id).unwrap_or(0), x.num));
+        let acts: &[(&str, bool, bool)] = if first.is_some() { &[("تشغيل الكل", true, true)] } else { &[] };
+        if self.banner(ui, 232.0, Art::Heart, "قائمة تشغيل", "السور المفضلة", &count, Color32::from_rgb(92, 22, 40), acts).is_some() {
+            if let Some((ri, n)) = first {
+                self.play_surah(ri, n);
+            }
+        }
+        ui.add_space(22.0);
+        if self.liked.is_empty() {
+            let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 120.0), Sense::hover());
+            let p = ui.painter().clone();
+            ic_heart(&p, pos2(rect.center().x, rect.center().y - 22.0), 30.0, MUTED.gamma_multiply(0.5), false);
+            txt(&p, pos2(rect.center().x, rect.center().y + 20.0), Align2::CENTER_CENTER, "لم تضف أي سورة بعد — اضغط على القلب بجانب أي سورة", 14.5, MUTED, rect.width());
+            return;
+        }
+        let snapshot = self.liked.clone();
+        for (i, item) in snapshot.iter().enumerate() {
+            let rec_idx = RECITERS.iter().position(|r| r.id == item.rec_id).unwrap_or(0);
+            let playing = self.is_playing_surah(rec_idx, item.num);
+            let (go, heart) = self.list_row(ui, ("lk", i), Some(i + 1), &format!("سورة {}", SURAHS[item.num - 1]), &item.rec_name, playing, Some(true));
+            if go {
+                self.play_surah(rec_idx, item.num);
+            }
+            if heart {
+                self.toggle_like(rec_idx, item.num);
+            }
+        }
+    }
+
+    fn ui_azkar(&mut self, ui: &mut egui::Ui) {
+        self.ui_chips(ui);
+        self.title_row(ui, "أذكار الصباح والمساء", "اضغط على الذكر للعدّ");
+        ui.horizontal(|ui| {
+            if chip(ui, "أذكار الصباح", !self.azkar_evening).clicked() {
+                self.azkar_evening = false;
+                self.azkar_counts.clear();
+            }
+            if chip(ui, "أذكار المساء", self.azkar_evening).clicked() {
+                self.azkar_evening = true;
+                self.azkar_counts.clear();
+            }
+        });
+        ui.add_space(14.0);
+        let list = if self.azkar_evening { data::AZKAR_EVENING } else { data::AZKAR_MORNING };
+        for (i, z) in list.iter().enumerate() {
+            let rem = *self.azkar_counts.entry(i).or_insert(z.count);
+            let done = rem == 0;
+            let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 92.0), Sense::hover());
+            let resp = click(ui, rect, ("zikr", i));
+            let t = hov(ui, &resp);
+            let p = ui.painter().clone();
+            p.rect_filled(rect, 16.0, if done { GOLD.gamma_multiply(0.12) } else { mix(CARD, CARD_HI, t * 0.7) });
+            p.rect_stroke(rect, 16.0, Stroke::new(1.0_f32, if done { GOLD.gamma_multiply(0.5) } else { Color32::from_white_alpha(12) }));
+            txt(&p, pos2(rect.right() - 22.0, rect.center().y - 12.0), Align2::RIGHT_CENTER, z.text, 16.0, if done { MUTED } else { TEXT }, rect.width() - 120.0);
+            txt(&p, pos2(rect.right() - 22.0, rect.center().y + 18.0), Align2::RIGHT_CENTER, z.note, 12.5, GOLD_HI, rect.width() - 120.0);
+            let badge_c = pos2(rect.left() + 44.0, rect.center().y);
+            p.circle_filled(badge_c, 22.0, if done { GOLD } else { Color32::from_white_alpha(20) });
+            let btxt = if done { "✓".to_string() } else { rem.to_string() };
+            txt(&p, badge_c, Align2::CENTER_CENTER, &btxt, 15.0, TEXT, 40.0);
+            if resp.clicked() && rem > 0 {
+                self.azkar_counts.insert(i, rem - 1);
+            }
+            ui.add_space(10.0);
+        }
+    }
+
+    fn ui_settings(&mut self, ui: &mut egui::Ui) {
+        self.title_row(ui, "الإعدادات", "خصّص تجربة الاستماع");
+        if toggle_row(ui, "تنقية الصوت القديم", "إزالة الوشّ والهمهمة وتوضيح نبرة الصوت لحظياً", &mut self.settings.enhance) {
+            self.audio.enhance.store(self.settings.enhance, Ordering::SeqCst);
+            save_settings(&self.settings);
+        }
+        ui.add_space(12.0);
+        if toggle_row(ui, "التشغيل التلقائي", "تشغيل السورة أو الحلقة التالية عند انتهاء الحالية", &mut self.settings.autoplay) {
+            save_settings(&self.settings);
+        }
+        ui.add_space(12.0);
+        if toggle_row(ui, "إظهار الاستماع على ديسكورد", "يعرض السورة والقارئ الحالي في بروفايلك على Discord", &mut self.settings.discord_rpc) {
+            save_settings(&self.settings);
+            self.sync_discord();
+        }
+        ui.add_space(12.0);
+        // Playback speed card
+        let (srect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 82.0), Sense::hover());
+        let sp = ui.painter().clone();
+        sp.rect_filled(srect, 18.0, CARD);
+        txt(&sp, pos2(srect.right() - 24.0, srect.center().y - 12.0), Align2::RIGHT_CENTER, "سرعة التشغيل", 16.5, TEXT, srect.width() - 280.0);
+        txt(&sp, pos2(srect.right() - 24.0, srect.center().y + 13.0), Align2::RIGHT_CENTER, &format!("السرعة الحالية: {}x (مفيدة للبودكاست والدروس)", self.audio.speed), 13.0, MUTED, srect.width() - 280.0);
+        let (sbtn, _) = pill_abs(ui, srect.left() + 140.0, srect.center().y, &format!("{}x", self.audio.speed), true, false);
+        if sbtn.clicked() { self.audio.cycle_speed(); }
+        ui.add_space(12.0);
+        // Sleep timer card
+        let (trect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 82.0), Sense::hover());
+        let tp = ui.painter().clone();
+        tp.rect_filled(trect, 18.0, CARD);
+        let t_sub = if let Some(u) = self.sleep_until {
+            let rem = u.saturating_duration_since(std::time::Instant::now()).as_secs();
+            format!("الإيقاف التلقائي بعد {:02}:{:02}", rem / 60, rem % 60)
+        } else {
+            "إيقاف التلاوة تلقائياً بعد وقت محدد".to_string()
+        };
+        txt(&tp, pos2(trect.right() - 24.0, trect.center().y - 12.0), Align2::RIGHT_CENTER, "مؤقت النوم", 16.5, TEXT, trect.width() - 340.0);
+        txt(&tp, pos2(trect.right() - 24.0, trect.center().y + 13.0), Align2::RIGHT_CENTER, &t_sub, 13.0, if self.sleep_until.is_some() { GOLD_HI } else { MUTED }, trect.width() - 340.0);
+        let mut lx = trect.left() + 84.0;
+        for (lbl, mins) in [("إيقاف", 0u64), ("15 د", 15), ("30 د", 30), ("60 د", 60)] {
+            let (r, _) = pill_abs(ui, lx, trect.center().y, lbl, mins > 0 && self.sleep_until.is_some(), false);
+            if r.clicked() {
+                self.sleep_until = if mins == 0 { None } else { Some(std::time::Instant::now() + std::time::Duration::from_secs(mins * 60)) };
+            }
+            lx += 78.0;
+        }
+        ui.add_space(12.0);
+        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 82.0), Sense::hover());
+        let p = ui.painter().clone();
+        p.rect_filled(rect, 18.0, CARD);
+        txt(&p, pos2(rect.right() - 24.0, rect.center().y - 12.0), Align2::RIGHT_CENTER, "الصور المحفوظة", 16.5, TEXT, rect.width() - 220.0);
+        txt(&p, pos2(rect.right() - 24.0, rect.center().y + 13.0), Align2::RIGHT_CENTER, &format!("{} صورة على جهازك", self.images.cached_count()), 13.0, MUTED, rect.width() - 220.0);
+        let (resp, _) = pill_abs(ui, rect.left() + 170.0, rect.center().y, "مسح الكاش", false, false);
+        if resp.clicked() {
+            self.images.clear_cache();
+        }
+    }
+
+    fn ui_search(&mut self, ui: &mut egui::Ui) {
+        let q = self.search.trim().to_string();
+        self.title_row(ui, "نتائج البحث", &format!("«{}»", q));
+        let recs: Vec<usize> = RECITERS.iter().enumerate().filter(|(_, r)| r.name.contains(&q)).map(|(i, _)| i).collect();
+        let surahs: Vec<usize> = SURAHS.iter().enumerate().filter(|(_, s)| s.contains(&q)).map(|(i, _)| i + 1).collect();
+        if recs.is_empty() && surahs.is_empty() {
+            let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 120.0), Sense::hover());
+            let p = ui.painter().clone();
+            ic_search(&p, pos2(rect.center().x, rect.center().y - 22.0), 34.0, MUTED.gamma_multiply(0.5));
+            txt(&p, pos2(rect.center().x, rect.center().y + 22.0), Align2::CENTER_CENTER, "لا توجد نتائج مطابقة", 15.0, MUTED, rect.width());
+            return;
+        }
+        if !recs.is_empty() {
+            let rects = grid_rects(ui, recs.len(), 172.0, 16.0, 8, |cw| cw + 56.0);
+            for (k, rect) in rects.iter().enumerate() {
+                let i = recs[k];
+                let r = &RECITERS[i];
+                if self.media_card(ui, *rect, ("sq", i), CardArt::Circle(r.image, r.name), r.name, "قارئ", MUTED) {
+                    self.active_rec = i;
+                    self.view = View::Reciter(i);
+                }
+            }
+        }
+        if !surahs.is_empty() {
+            self.section(ui, "السور", None);
+            let ar_i = self.active_rec;
+            for num in surahs {
+                let playing = self.is_playing_surah(ar_i, num);
+                let (go, _) = self.list_row(ui, ("ss", num), Some(num), &format!("سورة {}", SURAHS[num - 1]), RECITERS[ar_i].name, playing, None);
+                if go {
+                    self.play_surah(ar_i, num);
+                }
+            }
+        }
+    }
+}
+
+fn main() -> eframe::Result<()> {
+    let icon = resvg::usvg::Tree::from_data(LOGO_SVG, &resvg::usvg::Options::default()).ok().and_then(|tree| {
+        let sz = tree.size();
+        let scale = 64.0 / sz.width().max(sz.height()).max(1.0);
+        let mut pixmap = resvg::tiny_skia::Pixmap::new(64, 64)?;
+        let dx = (64.0 - sz.width() * scale) * 0.5;
+        let dy = (64.0 - sz.height() * scale) * 0.5;
+        let ts = resvg::tiny_skia::Transform::from_scale(scale, scale).post_translate(dx, dy);
+        resvg::render(&tree, ts, &mut pixmap.as_mut());
+        Some(std::sync::Arc::new(egui::IconData { rgba: pixmap.take(), width: 64, height: 64 }))
+    });
+    let mut vp = egui::ViewportBuilder::default()
+        .with_decorations(false)
+        .with_inner_size([1280.0, 820.0])
+        .with_min_inner_size([940.0, 640.0])
+        .with_title("AD Quran");
+    if let Some(ic) = icon {
+        vp = vp.with_icon(ic);
+    }
+    let options = eframe::NativeOptions {
+        viewport: vp,
+        ..Default::default()
+    };
+    eframe::run_native("AD Quran", options, Box::new(|cc| Ok(Box::new(AdQuranApp::new(cc)))))
+}
