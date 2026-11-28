@@ -677,12 +677,13 @@ impl AdQuranApp {
         match &self.track {
             Some(Track::Surah { rec_idx, num }) => {
                 let rec = &RECITERS[*rec_idx];
-                let img = if !rec.image.is_empty() { rec.image } else { surah_cover(*num) };
+                let img = if !rec.image.is_empty() && !rec.image.starts_with("builtin:") { rec.image } else { surah_cover(*num) };
                 self.discord.update(format!("سورة {}", SURAHS[*num - 1]), rec.name.to_string(), img.to_string());
             }
             Some(Track::PodcastEp { pod_idx, title, .. }) => {
                 let p = &PODCASTS[*pod_idx];
-                self.discord.update(title.clone(), format!("{} · {}", p.speaker, p.title), p.cover.to_string());
+                let img = if p.cover.starts_with("builtin:") { surah_cover(1) } else { p.cover };
+                self.discord.update(title.clone(), format!("{} · {}", p.speaker, p.title), img.to_string());
             }
             None => self.discord.clear(),
         }
@@ -943,7 +944,13 @@ impl AdQuranApp {
         let p = ui.painter().clone();
         p.rect_filled(rect, Rounding::same(r), mix(WINE, CARD_HI, 0.4));
         let tex = self.images.get(&ctx, url).map(|t| (t.id(), t.size_vec2()));
-        let t = if url.is_empty() { 0.0 } else { ctx.animate_bool_with_time(Id::new(("imgfade", url)), tex.is_some(), 0.45) };
+        let t = if url.is_empty() {
+            0.0
+        } else if url.starts_with("builtin:") && tex.is_some() {
+            1.0
+        } else {
+            ctx.animate_bool_with_time(Id::new(("imgfade", url)), tex.is_some(), 0.45)
+        };
         if let Some((tid, size)) = tex {
             let ta = rect.width() / rect.height();
             let ia = size.x / size.y;

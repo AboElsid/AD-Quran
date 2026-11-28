@@ -34,8 +34,8 @@ fn main() {
     let rc_content = format!(
         r#"1 ICON "{ico_escaped}"
 1 VERSIONINFO
-FILEVERSION 2,3,1,0
-PRODUCTVERSION 2,3,1,0
+FILEVERSION 2,4,0,0
+PRODUCTVERSION 2,4,0,0
 FILEFLAGSMASK 0x3fL
 FILEFLAGS 0x0L
 FILEOS 0x40004L
@@ -48,12 +48,12 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "DR.AD (AD Studio) - AboElsid\0"
             VALUE "FileDescription", "AD Quran - Native Quran & Islamic Podcasts Player\0"
-            VALUE "FileVersion", "2.3.1.0\0"
+            VALUE "FileVersion", "2.4.0.0\0"
             VALUE "InternalName", "AD-Quran\0"
             VALUE "LegalCopyright", "Copyright (C) 2026 DR.AD (AD Studio) - AboElsid | discord.gg/QJC8KWZ6F6\0"
             VALUE "OriginalFilename", "AD-Quran.exe\0"
             VALUE "ProductName", "AD Quran\0"
-            VALUE "ProductVersion", "2.3.1.0\0"
+            VALUE "ProductVersion", "2.4.0.0\0"
         END
     END
     BLOCK "VarFileInfo"

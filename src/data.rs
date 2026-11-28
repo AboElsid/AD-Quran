@@ -206,26 +206,26 @@ impl Reciter {
 }
 
 pub const RECITERS: &[Reciter] = &[
-    Reciter { id: 86, name: "ناصر القطامي", riwayah: "حفص عن عاصم - مرتل", server: "https://cdn.mp3quran.net/audio/nasser-qatami/r1/", image: "https://thumb.wikimedia.org/wikipedia/commons/thumb/c/ca/%D8%B5%D9%88%D8%B1%D8%A9_%D8%B4%D8%AE%D8%B5%D9%8A%D8%A9_%D8%A7%D9%84%D8%B4%D9%8A%D8%AE_%D9%86%D8%A7%D8%B5%D8%B1_%D8%A7%D9%84%D9%82%D8%B7%D8%A7%D9%85%D9%8A.jpg/500px-%D8%B5%D9%88%D8%B1%D8%A9_%D8%B4%D8%AE%D8%B5%D9%8A%D8%A9_%D8%A7%D9%84%D8%B4%D9%8A%D8%AE_%D9%86%D8%A7%D8%B5%D8%B1_%D8%A7%D9%84%D9%82%D8%B7%D8%A7%D9%85%D9%8A.jpg" },
-    Reciter { id: 102, name: "ماهر المعيقلي", riwayah: "حفص عن عاصم - المصحف المجود", server: "https://cdn.mp3quran.net/audio/maher-muaiqly/r3/", image: "https://upload.wikimedia.org/wikipedia/commons/9/90/Maher_Al_Mueaqly.png" },
-    Reciter { id: 123, name: "مشاري العفاسي", riwayah: "حفص عن عاصم - مرتل", server: "https://cdn.mp3quran.net/audio/mishary-alafasy/r2/", image: "https://upload.wikimedia.org/wikipedia/commons/2/24/%D0%9C%D0%B8%D1%88%D0%B0%D1%80%D0%B8_%D0%A0%D0%B0%D1%88%D0%B8%D0%B4.jpg" },
-    Reciter { id: 51, name: "عبدالباسط عبدالصمد", riwayah: "حفص عن عاصم - مرتل", server: "https://cdn.mp3quran.net/audio/abdulbasit-abdulsamad/r3/", image: "https://thumb.wikimedia.org/wikipedia/commons/thumb/b/b9/Abdul_Basit_Abd_us-Samad_in_South_Africa_in_1966_%283%29_%28cropped%29.jpg/500px-Abdul_Basit_Abd_us-Samad_in_South_Africa_in_1966_%283%29_%28cropped%29.jpg" },
-    Reciter { id: 112, name: "محمد صديق المنشاوي", riwayah: "حفص عن عاصم - مرتل", server: "https://cdn.mp3quran.net/audio/muhammad-minshawi/r4/", image: "https://upload.wikimedia.org/wikipedia/commons/e/ee/Elminshwey.jpg" },
-    Reciter { id: 118, name: "محمود خليل الحصري", riwayah: "قالون عن نافع - مرتل", server: "https://cdn.mp3quran.net/audio/mahmoud-husary/r5/", image: "https://upload.wikimedia.org/wikipedia/commons/7/70/Hussary.jpg" },
-    Reciter { id: 54, name: "عبدالرحمن السديس", riwayah: "حفص عن عاصم - مرتل", server: "https://cdn.mp3quran.net/audio/abdulrahman-sudais/r1/", image: "https://thumb.wikimedia.org/wikipedia/commons/thumb/1/18/Abdul-Rahman_Al-Sudais_%28Cropped%2C_2011%29.jpg/500px-Abdul-Rahman_Al-Sudais_%28Cropped%2C_2011%29.jpg" },
-    Reciter { id: 92, name: "ياسر الدوسري", riwayah: "حفص عن عاصم - مرتل", server: "https://cdn.mp3quran.net/audio/yasser-dosari/r1/", image: "https://thumb.wikimedia.org/wikipedia/commons/thumb/8/8b/Yasser_Al-Dosari_%28cropped%29.jpg/500px-Yasser_Al-Dosari_%28cropped%29.jpg" },
-    Reciter { id: 30, name: "سعد الغامدي", riwayah: "حفص عن عاصم - مرتل", server: "https://cdn.mp3quran.net/audio/saad-ghamdi/r1/", image: "https://thumb.wikimedia.org/wikipedia/commons/thumb/4/43/Saad_al_Ghamdi.jpg/500px-Saad_al_Ghamdi.jpg" },
-    Reciter { id: 31, name: "سعود الشريم", riwayah: "حفص عن عاصم - مرتل", server: "https://cdn.mp3quran.net/audio/saud-shuraim/r1/", image: "https://upload.wikimedia.org/wikipedia/commons/5/5d/Saud_Shuraim_doing_the_Khutbah.png" },
-    Reciter { id: 74, name: "علي الحذيفي", riwayah: "حفص عن عاصم - مرتل", server: "https://cdn.mp3quran.net/audio/ali-hudhaifi/r3/", image: "https://upload.wikimedia.org/wikipedia/commons/d/d7/Huthaify.jpg" },
-    Reciter { id: 125, name: "مصطفى إسماعيل", riwayah: "حفص عن عاصم - المصحف المجود", server: "https://cdn.mp3quran.net/audio/mustafa-ismail/r2/", image: "https://upload.wikimedia.org/wikipedia/commons/5/55/Mostafa_Ismaeel.jpg" },
+    Reciter { id: 86, name: "ناصر القطامي", riwayah: "حفص عن عاصم - مرتل", server: "https://cdn.mp3quran.net/audio/nasser-qatami/r1/", image: "builtin:qatami" },
+    Reciter { id: 102, name: "ماهر المعيقلي", riwayah: "حفص عن عاصم - المصحف المجود", server: "https://cdn.mp3quran.net/audio/maher-muaiqly/r3/", image: "builtin:maher" },
+    Reciter { id: 123, name: "مشاري العفاسي", riwayah: "حفص عن عاصم - مرتل", server: "https://cdn.mp3quran.net/audio/mishary-alafasy/r2/", image: "builtin:mishary" },
+    Reciter { id: 51, name: "عبدالباسط عبدالصمد", riwayah: "حفص عن عاصم - مرتل", server: "https://cdn.mp3quran.net/audio/abdulbasit-abdulsamad/r3/", image: "builtin:abdulbasit" },
+    Reciter { id: 112, name: "محمد صديق المنشاوي", riwayah: "حفص عن عاصم - مرتل", server: "https://cdn.mp3quran.net/audio/muhammad-minshawi/r4/", image: "builtin:minshawi" },
+    Reciter { id: 118, name: "محمود خليل الحصري", riwayah: "قالون عن نافع - مرتل", server: "https://cdn.mp3quran.net/audio/mahmoud-husary/r5/", image: "builtin:husary" },
+    Reciter { id: 54, name: "عبدالرحمن السديس", riwayah: "حفص عن عاصم - مرتل", server: "https://cdn.mp3quran.net/audio/abdulrahman-sudais/r1/", image: "builtin:sudais" },
+    Reciter { id: 92, name: "ياسر الدوسري", riwayah: "حفص عن عاصم - مرتل", server: "https://cdn.mp3quran.net/audio/yasser-dosari/r1/", image: "builtin:dosari" },
+    Reciter { id: 30, name: "سعد الغامدي", riwayah: "حفص عن عاصم - مرتل", server: "https://cdn.mp3quran.net/audio/saad-ghamdi/r1/", image: "builtin:ghamdi" },
+    Reciter { id: 31, name: "سعود الشريم", riwayah: "حفص عن عاصم - مرتل", server: "https://cdn.mp3quran.net/audio/saud-shuraim/r1/", image: "builtin:shuraim" },
+    Reciter { id: 74, name: "علي الحذيفي", riwayah: "حفص عن عاصم - مرتل", server: "https://cdn.mp3quran.net/audio/ali-hudhaifi/r3/", image: "builtin:hudhaifi" },
+    Reciter { id: 125, name: "مصطفى إسماعيل", riwayah: "حفص عن عاصم - المصحف المجود", server: "https://cdn.mp3quran.net/audio/mustafa-ismail/r2/", image: "builtin:ismail" },
     Reciter { id: 217, name: "بندر بليلة", riwayah: "حفص عن عاصم - مرتل", server: "https://cdn.mp3quran.net/audio/bandar-baleela/r1/", image: "https://thumb.wikimedia.org/wikipedia/commons/thumb/8/87/Bandar_Baleela.jpg/500px-Bandar_Baleela.jpg" },
-    Reciter { id: 160, name: "عادل الكلباني", riwayah: "حفص عن عاصم - مرتل", server: "https://cdn.mp3quran.net/audio/adel-kalbani/r1/", image: "https://thumb.wikimedia.org/wikipedia/commons/thumb/8/82/Kalbani.jpg/500px-Kalbani.jpg" },
-    Reciter { id: 5, name: "أحمد بن علي العجمي", riwayah: "حفص عن عاصم - مرتل", server: "https://cdn.mp3quran.net/audio/ahmad-ajmi/r1/", image: "" },
-    Reciter { id: 81, name: "فارس عباد", riwayah: "حفص عن عاصم - مرتل", server: "https://cdn.mp3quran.net/audio/fares-abbad/r1/", image: "" },
-    Reciter { id: 253, name: "إسلام صبحي", riwayah: "حفص عن عاصم - مرتل", server: "https://cdn.mp3quran.net/audio/islam-sobhi/r1/", image: "" },
-    Reciter { id: 231, name: "هزاع البلوشي", riwayah: "حفص عن عاصم - مرتل", server: "https://cdn.mp3quran.net/audio/hazza-balushi/r1/", image: "" },
-    Reciter { id: 4, name: "أبو بكر الشاطري", riwayah: "حفص عن عاصم - مرتل", server: "https://cdn.mp3quran.net/audio/abubakr-shatri/r1/", image: "" },
-    Reciter { id: 76, name: "علي جابر", riwayah: "حفص عن عاصم - مرتل", server: "https://cdn.mp3quran.net/audio/ali-jaber/r1/", image: "" },
+    Reciter { id: 160, name: "عادل الكلباني", riwayah: "حفص عن عاصم - مرتل", server: "https://cdn.mp3quran.net/audio/adel-kalbani/r1/", image: "builtin:kalbani" },
+    Reciter { id: 5, name: "أحمد بن علي العجمي", riwayah: "حفص عن عاصم - مرتل", server: "https://cdn.mp3quran.net/audio/ahmad-ajmi/r1/", image: "builtin:ajmi" },
+    Reciter { id: 81, name: "فارس عباد", riwayah: "حفص عن عاصم - مرتل", server: "https://cdn.mp3quran.net/audio/fares-abbad/r1/", image: "builtin:abbad" },
+    Reciter { id: 253, name: "إسلام صبحي", riwayah: "حفص عن عاصم - مرتل", server: "https://cdn.mp3quran.net/audio/islam-sobhi/r1/", image: "builtin:sobhi" },
+    Reciter { id: 231, name: "هزاع البلوشي", riwayah: "حفص عن عاصم - مرتل", server: "https://cdn.mp3quran.net/audio/hazza-balushi/r1/", image: "builtin:balushi" },
+    Reciter { id: 4, name: "أبو بكر الشاطري", riwayah: "حفص عن عاصم - مرتل", server: "https://cdn.mp3quran.net/audio/abubakr-shatri/r1/", image: "builtin:shatri" },
+    Reciter { id: 76, name: "علي جابر", riwayah: "حفص عن عاصم - مرتل", server: "https://cdn.mp3quran.net/audio/ali-jaber/r1/", image: "builtin:jaber" },
 ];
 
 pub fn surah_cover(num: usize) -> &'static str {
@@ -286,7 +286,7 @@ pub const PODCASTS: &[PodcastSeries] = &[
     PodcastSeries { id: "rss:https://anchor.fm/s/f9879e08/podcast/rss", title: "سلسلة الطريق", speaker: "مصطفى حسني", count: 96, cover: "https://is1-ssl.mzstatic.com/image/thumb/Podcasts211/v4/cf/08/8e/cf088e95-f981-3b9f-78cf-8fb9e52db87a/mza_15548057616579459930.jpg/600x600bb.jpg" },
     PodcastSeries { id: "mohammad-hassaan-155-khotab-moassera-almawso3a-alsawteyya-mp3", title: "موسوعة الدروس والخطب", speaker: "الشيخ محمد حسان", count: 156, cover: "https://thumb.wikimedia.org/wikipedia/commons/thumb/6/69/Al_Azhar_Mosque.jpg/500px-Al_Azhar_Mosque.jpg" },
     PodcastSeries { id: "Qisas_Sahaba", title: "قصص الصحابة", speaker: "قصص مختارة", count: 20, cover: "https://thumb.wikimedia.org/wikipedia/commons/thumb/0/0c/Masjid_Nabawi_The_Prophet%27s_Mosque%2C_Madina.jpg/500px-Masjid_Nabawi_The_Prophet%27s_Mosque%2C_Madina.jpg" },
-    PodcastSeries { id: "3_20251028_202510", title: "قصص الأنبياء", speaker: "الشيخ محمد متولي الشعراوي", count: 43, cover: "https://upload.wikimedia.org/wikipedia/commons/d/da/Sheik_Sharawy.jpg" },
+    PodcastSeries { id: "3_20251028_202510", title: "قصص الأنبياء", speaker: "الشيخ محمد متولي الشعراوي", count: 43, cover: "builtin:sharawy" },
     PodcastSeries { id: "2_20200913_20200913", title: "كأنك تراه", speaker: "د. حازم شومان", count: 29, cover: "https://thumb.wikimedia.org/wikipedia/commons/thumb/8/89/The_Ka%27ba%2C_Great_Mosque_of_Mecca%2C_Saudi_Arabia_%284%29.jpg/500px-The_Ka%27ba%2C_Great_Mosque_of_Mecca%2C_Saudi_Arabia_%284%29.jpg" },
     PodcastSeries { id: "Fi_Dilal_Seera_RagheB_SarjanI_Al_Ahd-maKKi_uP_bY_mUSLEm", title: "في ظلال السيرة (العهد المكي)", speaker: "د. راغب السرجاني", count: 14, cover: "https://thumb.wikimedia.org/wikipedia/commons/thumb/b/b8/Edited_Great_Mosque_of_Mecca1_5-2019-ccsa4.0_%28cropped%29.jpg/500px-Edited_Great_Mosque_of_Mecca1_5-2019-ccsa4.0_%28cropped%29.jpg" },
     PodcastSeries { id: "Fi_Dilal_Seera_RagheB_SarjanI_Al_Ahd-madani_uP_bY_mUSLEm", title: "في ظلال السيرة (العهد المدني)", speaker: "د. راغب السرجاني", count: 32, cover: "https://thumb.wikimedia.org/wikipedia/commons/thumb/8/87/Jerusalem-2013-Temple_Mount-Al-Aqsa_Mosque_%28NE_exposure%29.jpg/500px-Jerusalem-2013-Temple_Mount-Al-Aqsa_Mosque_%28NE_exposure%29.jpg" },
@@ -706,10 +706,50 @@ impl ImageStore {
         format!("{:016x}.img", h)
     }
 
+fn builtin_image_bytes(key: &str) -> Option<&'static [u8]> {
+    Some(match key {
+        "qatami" => include_bytes!("ui/portraits/qatami.jpg"),
+        "maher" => include_bytes!("ui/portraits/maher.jpg"),
+        "mishary" => include_bytes!("ui/portraits/mishary.jpg"),
+        "abdulbasit" => include_bytes!("ui/portraits/abdulbasit.jpg"),
+        "minshawi" => include_bytes!("ui/portraits/minshawi.jpg"),
+        "husary" => include_bytes!("ui/portraits/husary.jpg"),
+        "sudais" => include_bytes!("ui/portraits/sudais.jpg"),
+        "dosari" => include_bytes!("ui/portraits/dosari.jpg"),
+        "ghamdi" => include_bytes!("ui/portraits/ghamdi.jpg"),
+        "shuraim" => include_bytes!("ui/portraits/shuraim.jpg"),
+        "hudhaifi" => include_bytes!("ui/portraits/hudhaifi.jpg"),
+        "ismail" => include_bytes!("ui/portraits/ismail.jpg"),
+        "kalbani" => include_bytes!("ui/portraits/kalbani.jpg"),
+        "ajmi" => include_bytes!("ui/portraits/ajmi.jpg"),
+        "abbad" => include_bytes!("ui/portraits/abbad.jpg"),
+        "sobhi" => include_bytes!("ui/portraits/sobhi.jpg"),
+        "balushi" => include_bytes!("ui/portraits/balushi.jpg"),
+        "shatri" => include_bytes!("ui/portraits/shatri.jpg"),
+        "jaber" => include_bytes!("ui/portraits/jaber.jpg"),
+        "sharawy" => include_bytes!("ui/portraits/sharawy.jpg"),
+        _ => return None,
+    })
+}
+
     pub fn get(&mut self, ctx: &Context, url: &str) -> Option<&TextureHandle> {
         if url.is_empty() { return None; }
         if self.textures.contains_key(url) {
             return self.textures.get(url);
+        }
+        // Instant zero-network path for embedded unified portraits
+        if let Some(key) = url.strip_prefix("builtin:") {
+            if let Some(bytes) = Self::builtin_image_bytes(key) {
+                if let Ok(dyn_img) = image::load_from_memory(bytes) {
+                    let rgba = dyn_img.to_rgba8();
+                    let size = [rgba.width() as usize, rgba.height() as usize];
+                    let cimg = ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
+                    let tex = ctx.load_texture(url, cimg, TextureOptions::LINEAR);
+                    self.textures.insert(url.to_string(), tex);
+                    return self.textures.get(url);
+                }
+            }
+            return None;
         }
         let mut ready: Option<ColorImage> = None;
         let mut needs_spawn = false;
