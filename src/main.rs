@@ -1063,7 +1063,7 @@ impl AdQuranApp {
         ui.add_space(12.0);
     }
 
-    /// Spotify-style media card. Returns true when clicked.
+    /// Modern media card. Returns true when clicked.
     fn media_card(&mut self, ui: &mut egui::Ui, rect: Rect, key: (&str, usize), art: CardArt, title: &str, sub: &str, sub_col: Color32) -> bool {
         let resp = click(ui, rect, key);
         let t = hov(ui, &resp);
@@ -1269,7 +1269,7 @@ impl eframe::App for AdQuranApp {
             let full = ctx.available_rect();
             let p = ui.painter();
             if is_lyrics_view {
-                // Spotify-style immersive full-canvas atmospheric gradient
+                // Modern immersive full-canvas atmospheric gradient
                 let (c0, c1) = (Color32::from_rgb(66, 30, 46), Color32::from_rgb(26, 13, 21));
                 let mut m = Mesh::default();
                 m.colored_vertex(full.left_top(), c0);
@@ -1594,7 +1594,7 @@ impl AdQuranApp {
 
                         match track {
                             Track::Surah { rec_idx, num } => {
-                                // Spotify-style Live Mini Synced Ayahs Card
+                                // Modern Live Mini Synced Ayahs Card
                                 self.mini_lyrics_card(ui, ctx, rec_idx, num, w);
                                 ui.add_space(12.0);
                                 self.info_card(ui, "np_info", "بيانات التلاوة", RECITERS[rec_idx].riwayah, false);
@@ -1631,7 +1631,7 @@ impl AdQuranApp {
             });
     }
 
-    /// Compact Spotify-style live synced Ayahs card inside the Now-Playing sidebar.
+    /// Compact Modern live synced Ayahs card inside the Now-Playing sidebar.
     fn mini_lyrics_card(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, rec_idx: usize, num: usize, w: f32) {
         let rec = &RECITERS[rec_idx];
         self.ensure_surah_lyrics_loaded(ctx, rec.id, num);
@@ -2161,7 +2161,7 @@ impl AdQuranApp {
         let timings = self.timing_cache.lock().ok().and_then(|m| m.get(&(rec.id, num)).cloned());
         let has_sync = timings.as_ref().map(|t| !t.is_empty()).unwrap_or(false);
 
-        // Minimal Spotify-style top bar inside the immersive canvas (dynamic spacing, zero overlap)
+        // Minimal Modern top bar inside the immersive canvas (dynamic spacing, zero overlap)
         let avail_w = ui.available_width();
         let (hdr, _) = ui.allocate_exact_size(vec2(avail_w, 54.0), Sense::hover());
         let hp = ui.painter().clone();
@@ -2242,7 +2242,7 @@ impl AdQuranApp {
             self.last_active_ayah = active_ayah;
         }
 
-        // Focused centered reading column (borderless, pure typography like Spotify Fullscreen Lyrics)
+        // Focused centered reading column (borderless, pure typography fullscreen live view)
         let col_w = (avail_w - 60.0).clamp(360.0, 840.0);
         let col_pad = ((avail_w - col_w) * 0.5).max(0.0);
         let p_measure = ui.painter().clone();
@@ -2411,7 +2411,7 @@ impl AdQuranApp {
                 txt(&hp, pos2(hrect.right(), hrect.center().y + 20.0), Align2::RIGHT_CENTER, "خصّص الصوت والعرض والتخزين لتجربة استماع مثالية", 13.5, MUTED, col_w);
                 ui.add_space(10.0);
 
-                // Local helpers for clean Spotify-style sections & borderless rows
+                // Local helpers for clean Modern sections & borderless rows
                 let section_hdr = |ui: &mut egui::Ui, title: &str, top_div: bool| {
                     if top_div {
                         ui.add_space(10.0);
@@ -2462,21 +2462,24 @@ impl AdQuranApp {
                     save_settings(&self.settings);
                 }
 
+                let pill_w = |p: &Painter, lbl: &str| p.layout_no_wrap(a(lbl), FontId::proportional(15.0), TEXT).size().x + 44.0;
+
                 // Playback speed row
                 {
                     let (rect, _) = ui.allocate_exact_size(vec2(col_w, 54.0), Sense::hover());
                     let p = ui.painter().clone();
-                    txt(&p, pos2(rect.right() - 6.0, rect.center().y - 10.0), Align2::RIGHT_CENTER, "سرعة التشغيل", 14.5, TEXT, col_w - 260.0);
-                    txt(&p, pos2(rect.right() - 6.0, rect.center().y + 11.0), Align2::RIGHT_CENTER, "مفيدة لتسريع حلقات البودكاست والدروس", 12.5, MUTED, col_w - 260.0);
-                    let mut lx = rect.left() + 68.0;
+                    txt(&p, pos2(rect.right() - 6.0, rect.center().y - 10.0), Align2::RIGHT_CENTER, "سرعة التشغيل", 14.5, TEXT, col_w - 280.0);
+                    txt(&p, pos2(rect.right() - 6.0, rect.center().y + 11.0), Align2::RIGHT_CENTER, "مفيدة لتسريع حلقات البودكاست والدروس", 12.5, MUTED, col_w - 280.0);
+                    let mut lx = rect.left();
                     for sp in [1.0_f32, 1.25, 1.5] {
                         let lbl = format!("{}x", sp);
+                        let w = pill_w(&p, &lbl);
                         let active = (self.audio.speed - sp).abs() < 0.05;
-                        let (r, _) = pill_abs(ui, lx, rect.center().y, &lbl, active, false);
+                        let (r, _) = pill_abs(ui, lx + w, rect.center().y, &lbl, active, false);
                         if r.clicked() {
                             self.audio.set_speed(sp);
                         }
-                        lx += 74.0;
+                        lx += w + 8.0;
                     }
                 }
 
@@ -2518,7 +2521,7 @@ impl AdQuranApp {
                         save_settings(&self.settings);
                     }
 
-                    // Interactive 6-band EQ graph (Spotify style)
+                    // Interactive 6-band EQ graph 
                     let graph = Rect::from_min_max(
                         pos2(eq_card.left() + 60.0, eq_card.top() + 68.0),
                         pos2(eq_card.right() - 32.0, eq_card.bottom() - 42.0),
@@ -2588,25 +2591,27 @@ impl AdQuranApp {
                     let p = ui.painter().clone();
                     txt(&p, pos2(rect.right() - 6.0, rect.center().y - 10.0), Align2::RIGHT_CENTER, "حجم خط المصحف", 14.5, TEXT, col_w - 280.0);
                     txt(&p, pos2(rect.right() - 6.0, rect.center().y + 11.0), Align2::RIGHT_CENTER, "التحكم في حجم الخط العثماني في شاشة الآيات", 12.5, MUTED, col_w - 280.0);
-                    let mut lx = rect.left() + 74.0;
+                    let mut lx = rect.left();
                     for (lbl, sz) in [("عادي", 26.0_f32), ("متوسط", 32.0), ("كبير", 38.0)] {
+                        let w = pill_w(&p, lbl);
                         let active = (self.settings.mushaf_size - sz).abs() < 1.0;
-                        let (r, _) = pill_abs(ui, lx, rect.center().y, lbl, active, false);
+                        let (r, _) = pill_abs(ui, lx + w, rect.center().y, lbl, active, false);
                         if r.clicked() {
                             self.settings.mushaf_size = sz;
                             save_settings(&self.settings);
                         }
-                        lx += 82.0;
+                        lx += w + 8.0;
                     }
                 }
 
-                // Zoom Level dot stepper (just like Spotify)
+                // Zoom Level dot stepper
                 {
                     let (rect, _) = ui.allocate_exact_size(vec2(col_w, 92.0), Sense::hover());
                     let p = ui.painter().clone();
                     txt(&p, pos2(rect.right() - 6.0, rect.top() + 14.0), Align2::RIGHT_CENTER, "مستوى تكبير الواجهة (Zoom)", 14.5, TEXT, col_w - 130.0);
                     txt(&p, pos2(rect.right() - 6.0, rect.top() + 34.0), Align2::RIGHT_CENTER, "يمكنك أيضاً التكبير والتصغير بالاختصار Ctrl + و Ctrl -", 12.0, MUTED, col_w - 130.0);
-                    let (zrst, _) = pill_abs(ui, rect.left() + 108.0, rect.top() + 24.0, "إعادة ضبط", false, false);
+                    let rw = pill_w(&p, "إعادة ضبط");
+                    let (zrst, _) = pill_abs(ui, rect.left() + rw, rect.top() + 24.0, "إعادة ضبط", false, false);
                     if zrst.clicked() {
                         self.settings.zoom = 1.0;
                         save_settings(&self.settings);
@@ -2650,13 +2655,14 @@ impl AdQuranApp {
                     };
                     txt(&tp, pos2(trect.right() - 6.0, trect.center().y - 10.0), Align2::RIGHT_CENTER, "إيقاف مؤقت التلاوة", 14.5, TEXT, col_w - 330.0);
                     txt(&tp, pos2(trect.right() - 6.0, trect.center().y + 11.0), Align2::RIGHT_CENTER, &t_sub, 12.5, if self.sleep_until.is_some() { GOLD_HI } else { MUTED }, col_w - 330.0);
-                    let mut lx = trect.left() + 74.0;
+                    let mut lx = trect.left();
                     for (lbl, mins) in [("إيقاف", 0u64), ("15 د", 15), ("30 د", 30), ("60 د", 60)] {
-                        let (r, _) = pill_abs(ui, lx, trect.center().y, lbl, mins > 0 && self.sleep_until.is_some(), false);
+                        let w = pill_w(&tp, lbl);
+                        let (r, _) = pill_abs(ui, lx + w, trect.center().y, lbl, mins > 0 && self.sleep_until.is_some(), false);
                         if r.clicked() {
                             self.sleep_until = if mins == 0 { None } else { Some(std::time::Instant::now() + std::time::Duration::from_secs(mins * 60)) };
                         }
-                        lx += 76.0;
+                        lx += w + 8.0;
                     }
                 }
 
@@ -2675,7 +2681,8 @@ impl AdQuranApp {
                     let p1 = ui.painter().clone();
                     txt(&p1, pos2(r1.right() - 6.0, r1.center().y - 10.0), Align2::RIGHT_CENTER, &format!("التحميلات الأوفلاين: {}", dl_sz), 14.5, TEXT, col_w - 190.0);
                     txt(&p1, pos2(r1.right() - 6.0, r1.center().y + 11.0), Align2::RIGHT_CENTER, "السور وحلقات البودكاست المحفوظة للاستماع بدون إنترنت", 12.5, MUTED, col_w - 190.0);
-                    let (dbtn, _) = pill_abs(ui, r1.left() + 146.0, r1.center().y, "حذف التحميلات", false, false);
+                    let dw = pill_w(&p1, "حذف التحميلات");
+                    let (dbtn, _) = pill_abs(ui, r1.left() + dw, r1.center().y, "حذف التحميلات", false, false);
                     if dbtn.clicked() {
                         clear_offline_audio();
                     }
@@ -2685,7 +2692,8 @@ impl AdQuranApp {
                     let p2 = ui.painter().clone();
                     txt(&p2, pos2(r2.right() - 6.0, r2.center().y - 10.0), Align2::RIGHT_CENTER, &format!("الذاكرة المؤقتة (Cache): {}", c_sz), 14.5, TEXT, col_w - 190.0);
                     txt(&p2, pos2(r2.right() - 6.0, r2.center().y + 11.0), Align2::RIGHT_CENTER, &format!("{} محفوظة لتسريع فتح الصفحات", ar_count(self.images.cached_count(), "صورة واحدة", "صورتان", "صور", "صورة")), 12.5, MUTED, col_w - 190.0);
-                    let (cbtn, _) = pill_abs(ui, r2.left() + 146.0, r2.center().y, "مسح الكاش", false, false);
+                    let cw = pill_w(&p2, "مسح الكاش");
+                    let (cbtn, _) = pill_abs(ui, r2.left() + cw, r2.center().y, "مسح الكاش", false, false);
                     if cbtn.clicked() {
                         self.images.clear_cache();
                     }
@@ -2695,7 +2703,8 @@ impl AdQuranApp {
                     let p3 = ui.painter().clone();
                     txt(&p3, pos2(r3.right() - 6.0, r3.center().y - 10.0), Align2::RIGHT_CENTER, "مجلد التخزين المحلي", 14.5, TEXT, col_w - 170.0);
                     txt(&p3, pos2(r3.right() - 6.0, r3.center().y + 11.0), Align2::RIGHT_CENTER, &root_str, 12.0, MUTED, col_w - 170.0);
-                    let (obtn, _) = pill_abs(ui, r3.left() + 122.0, r3.center().y, "فتح المجلد", false, false);
+                    let ow = pill_w(&p3, "فتح المجلد");
+                    let (obtn, _) = pill_abs(ui, r3.left() + ow, r3.center().y, "فتح المجلد", false, false);
                     if obtn.clicked() {
                         let _ = std::process::Command::new("explorer").arg(cache_root()).spawn();
                     }
@@ -2714,7 +2723,8 @@ impl AdQuranApp {
                         None => MUTED,
                     };
                     txt(&bp, pos2(brect.right() - 6.0, brect.center().y + 11.0), Align2::RIGHT_CENTER, bsub, 12.0, bcol, col_w - 290.0);
-                    let (ebtn, _) = pill_abs(ui, brect.left() + 130.0, brect.center().y, "تصدير نسخة", true, false);
+                    let ew = pill_w(&bp, "تصدير نسخة");
+                    let (ebtn, _) = pill_abs(ui, brect.left() + ew, brect.center().y, "تصدير نسخة", true, false);
                     if ebtn.clicked() {
                         self.save_current_progress(true);
                         let bundle = BackupBundle {
@@ -2728,7 +2738,8 @@ impl AdQuranApp {
                             Err(e) => Some((format!("فشل التصدير: {}", e), false)),
                         };
                     }
-                    let (ibtn, _) = pill_abs(ui, brect.left() + 268.0, brect.center().y, "استيراد نسخة", false, false);
+                    let iw = pill_w(&bp, "استيراد نسخة");
+                    let (ibtn, _) = pill_abs(ui, brect.left() + ew + 8.0 + iw, brect.center().y, "استيراد نسخة", false, false);
                     if ibtn.clicked() {
                         self.backup_msg = match import_backup() {
                             Ok((b, _)) => {
@@ -2758,7 +2769,8 @@ impl AdQuranApp {
                     let pp = ui.painter().clone();
                     txt(&pp, pos2(prect.right() - 6.0, prect.center().y - 10.0), Align2::RIGHT_CENTER, &format!("AD Quran v{} — شفافية كاملة ومفتوح المصدر", env!("CARGO_PKG_VERSION")), 14.5, TEXT, col_w - 170.0);
                     txt(&pp, pos2(prect.right() - 6.0, prect.center().y + 11.0), Align2::RIGHT_CENTER, "تفاصيل الخصوصية، أمان التحديثات، والتواصل مع المطور داخل التطبيق", 12.5, MUTED, col_w - 170.0);
-                    let (pbtn, _) = pill_abs(ui, prect.left() + 142.0, prect.center().y, "عرض التفاصيل", false, false);
+                    let pw = pill_w(&pp, "عرض التفاصيل");
+                    let (pbtn, _) = pill_abs(ui, prect.left() + pw, prect.center().y, "عرض التفاصيل", false, false);
                     if pbtn.clicked() {
                         self.view = View::Privacy;
                     }
