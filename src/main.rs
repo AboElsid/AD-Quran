@@ -1147,8 +1147,7 @@ impl AdQuranApp {
                 for (label, view, active) in [
                     ("الرئيسية", View::Home, matches!(self.view, View::Home)),
                     ("القراء", View::Reciters, matches!(self.view, View::Reciters | View::Reciter(_))),
-                    ("الإعدادات", View::Settings, matches!(self.view, View::Settings)),
-                    ("الخصوصية والأمان", View::Privacy, matches!(self.view, View::Privacy)),
+                    ("الإعدادات", View::Settings, matches!(self.view, View::Settings | View::Privacy)),
                 ] {
                     let (resp, left) = nav_item(ui, right, cy, label, active);
                     if resp.clicked() {
@@ -1740,27 +1739,45 @@ impl AdQuranApp {
         if resp.clicked() {
             self.images.clear_cache();
         }
+        ui.add_space(12.0);
+        // Privacy & Security card inside Settings
+        let (prect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 82.0), Sense::hover());
+        let pp = ui.painter().clone();
+        pp.rect_filled(prect, 18.0, CARD);
+        pp.rect_stroke(prect, 18.0, Stroke::new(1.0_f32, GOLD.gamma_multiply(0.3)));
+        txt(&pp, pos2(prect.right() - 24.0, prect.center().y - 12.0), Align2::RIGHT_CENTER, "الخصوصية والأمان وعن التطبيق", 16.5, TEXT, prect.width() - 220.0);
+        txt(&pp, pos2(prect.right() - 24.0, prect.center().y + 13.0), Align2::RIGHT_CENTER, "شفافية التحديثات، حماية بياناتك، والتواصل مع المطور", 13.0, MUTED, prect.width() - 220.0);
+        let (pbtn, _) = pill_abs(ui, prect.left() + 170.0, prect.center().y, "عرض التفاصيل", true, false);
+        if pbtn.clicked() {
+            self.view = View::Privacy;
+        }
     }
 
     fn ui_privacy(&mut self, ui: &mut egui::Ui) {
-        self.title_row(ui, "الخصوصية والأمان", "شفافية كاملة حول كيفية عمل AD Quran وحماية بياناتك");
+        let (brect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 40.0), Sense::hover());
+        let (back_btn, _) = pill_abs(ui, brect.right(), brect.center().y, "رجوع للإعدادات", false, false);
+        if back_btn.clicked() {
+            self.view = View::Settings;
+        }
+        ui.add_space(6.0);
+        self.title_row(ui, "الخصوصية والأمان", "شفافية كاملة حول كيفية عمل التطبيق وحماية بياناتك");
 
         let cards: &[(&str, &str)] = &[
             (
-                "لا يوجد تتبع أو جمع بيانات (Zero Telemetry)",
+                "لا يوجد تتبع أو جمع بيانات",
                 "التطبيق لا يجمع أي بيانات شخصية، ولا يتتبع نشاطك، ولا يرسل أي تحليلات أو إحصائيات لأي طرف ثالث.",
             ),
             (
-                "مفتوح المصدر 100% وآمن",
-                "مبني بالكامل بلغة Rust الأصلية بدون إعلانات أو متصفح خفي، والكود المصدري متاح بالكامل للمراجعة العامة على GitHub.",
+                "مفتوح المصدر بالكامل وآمن",
+                "مبني بلغة Rust الأصلية بدون إعلانات أو متصفح خفي، والكود المصدري متاح بالكامل للمراجعة العامة على GitHub.",
             ),
             (
-                "الاتصالات الشبكية الموثوقة (HTTPS فقط)",
-                "يتصل التطبيق فقط بـ mp3quran.net (التلاوات)، archive.org و anchor.fm (البودكاست)، wikimedia.org (الصور)، و GitHub (التحديثات).",
+                "اتصالات شبكية موثوقة ومشفرة",
+                "يتصل التطبيق عبر HTTPS فقط بمصادر التلاوات والبودكاست وصور القراء وصفحة التحديثات الرسمية على GitHub.",
             ),
             (
                 "التحديثات التلقائية بشفافية تامة",
-                "يتحقق التطبيق من صفحة Releases الرسمية على GitHub فقط. لا يتم تحميل أو تثبيت أي تحديث إلا بعد ضغطك على زر «تحديث الآن»، ويمكنك دائماً التحميل يدوياً من GitHub.",
+                "يتحقق التطبيق من صفحة Releases الرسمية على GitHub فقط، ولا يحمّل أو يثبّت أي تحديث إلا بعد ضغطك على زر «تحديث الآن».",
             ),
             (
                 "التخزين المحلي على جهازك فقط",
@@ -1811,7 +1828,7 @@ impl AdQuranApp {
             &dp,
             pos2(drect.right() - 24.0, drect.top() + 56.0),
             Align2::RIGHT_CENTER,
-            &format!("تطوير: DR.AD (AD Studio) - AboElsid  ·  الإصدار v{}", env!("CARGO_PKG_VERSION")),
+            &format!("تطوير: DR.AD — AboElsid  ·  الإصدار v{}", env!("CARGO_PKG_VERSION")),
             14.0,
             TEXT,
             drect.width() - 48.0,
