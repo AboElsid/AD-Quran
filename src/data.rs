@@ -16,7 +16,28 @@ pub fn ar(input: &str) -> String {
     for (i, para) in bidi.paragraphs.iter().enumerate() {
         if i > 0 { out.push('\n'); }
         let line = para.range.clone();
-        out.push_str(&bidi.reorder_line(para, line));
+        let (levels, runs) = bidi.visual_runs(para, line);
+        for (level, run) in levels.into_iter().zip(runs) {
+            if level.is_rtl() {
+                for ch in reshaped[run].chars().rev() {
+                    out.push(match ch {
+                        '(' => ')',
+                        ')' => '(',
+                        '[' => ']',
+                        ']' => '[',
+                        '{' => '}',
+                        '}' => '{',
+                        '«' => '»',
+                        '»' => '«',
+                        '<' => '>',
+                        '>' => '<',
+                        _ => ch,
+                    });
+                }
+            } else {
+                out.push_str(&reshaped[run]);
+            }
+        }
     }
     out
 }
