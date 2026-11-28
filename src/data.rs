@@ -17,8 +17,11 @@ pub fn ar(input: &str) -> String {
         if i > 0 { out.push('\n'); }
         let line = para.range.clone();
         let (levels, runs) = bidi.visual_runs(para, line);
-        for (level, run) in levels.into_iter().zip(runs) {
-            if level.is_rtl() {
+        for run in runs {
+            if run.is_empty() {
+                continue;
+            }
+            if levels[run.start].is_rtl() {
                 for ch in reshaped[run].chars().rev() {
                     out.push(match ch {
                         '(' => ')',
@@ -364,5 +367,50 @@ impl ImageStore {
             });
         }
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ar;
+
+    #[test]
+    fn numbers_inside_arabic_are_not_reversed() {
+        let s18 = ar("سورة 18");
+        assert!(s18.contains("18"), "expected '18' in {:?}", s18);
+        assert!(!s18.contains("81"), "unexpected '81' in {:?}", s18);
+
+        let s67 = ar("سورة 67");
+        assert!(s67.contains("67"), "expected '67' in {:?}", s67);
+
+        let s56 = ar("سورة 56");
+        assert!(s56.contains("56"), "expected '56' in {:?}", s56);
+
+        let kahf = ar("سورة الكهف · مكية · 110 آية");
+        assert!(kahf.contains("110"), "expected '110' in {:?}", kahf);
+        assert!(!kahf.contains("011"), "unexpected '011' in {:?}", kahf);
+    }
+
+    #[test]
+    fn leading_numbers_keep_arabic_reversed_and_shaped() {
+        let one_surah = ar("1 سورة");
+        let surah_only = ar("سورة");
+        assert_eq!(one_surah, format!("{} 1", surah_only));
+
+        let twenty_reciters = ar("20 قارئ");
+        let reciter_only = ar("قارئ");
+        assert_eq!(twenty_reciters, format!("{} 20", reciter_only));
+    }
+
+    #[test]
+    fn brackets_and_latin_in_arabic() {
+        let s = ar("في ظلال السيرة (العهد المكي)");
+        let open_pos = s.find('(').expect("expected '('");
+        let close_pos = s.find(')').expect("expected ')'");
+        assert!(open_pos < close_pos, "visual '(' should appear left of ')' in {:?}", s);
+
+        let upd = ar("يوجد تحديث جديد (v2.1.0) متاح الآن لـ AD Quran");
+        assert!(upd.contains("v2.1.0"), "expected 'v2.1.0' in {:?}", upd);
+        assert!(upd.contains("AD Quran"), "expected 'AD Quran' in {:?}", upd);
     }
 }
