@@ -70,17 +70,32 @@ impl StreamShared {
         }
     }
 
-    /// Waits until at least `min_bytes` are buffered, or the stream ends/cancels.
-    fn wait_prebuffer(&self, min_bytes: usize) -> Option<(Vec<u8>, Option<u64>)> {
+    /// Waits until enough audio frames (past any ID3v2 header) are buffered, or stream ends/cancels.
+    fn wait_prebuffer(&self, min_audio_bytes: usize) -> Option<(Vec<u8>, Option<u64>)> {
         let mut st = self.state.lock().ok()?;
-        while st.data.len() < min_bytes && !st.finished && !st.cancelled {
+        loop {
+            if st.cancelled {
+                return None;
+            }
+            let mut needed = min_audio_bytes;
+            if st.data.len() >= 10 && &st.data[0..3] == b"ID3" {
+                let id3_size = 10
+                    + (((st.data[6] & 0x7f) as usize) << 21
+                        | ((st.data[7] & 0x7f) as usize) << 14
+                        | ((st.data[8] & 0x7f) as usize) << 7
+                        | (st.data[9] & 0x7f) as usize);
+                // Cap at 512 KB to avoid stalling on malformed/huge tags
+                needed = (id3_size + 32 * 1024).min(512 * 1024).max(min_audio_bytes);
+            }
+            if st.data.len() >= needed || st.finished {
+                if st.data.is_empty() {
+                    return None;
+                }
+                let sample_len = st.data.len().min(needed + 16 * 1024);
+                return Some((st.data[..sample_len].to_vec(), st.total_len));
+            }
             st = self.cvar.wait(st).ok()?;
         }
-        if st.cancelled || st.data.is_empty() {
-            return None;
-        }
-        let sample_len = st.data.len().min(min_bytes);
-        Some((st.data[..sample_len].to_vec(), st.total_len))
     }
 }
 
@@ -486,6 +501,7 @@ impl AudioEngine {
             // Background chunk reader
             let dl_shared = shared.clone();
             let dl_gen = play_gen.clone();
+            let dl_total_ms = total_ms.clone();
             let mut reader = resp.into_reader();
             std::thread::spawn(move || {
                 let mut chunk = [0u8; 16 * 1024];
@@ -511,6 +527,11 @@ impl AudioEngine {
                 if let Ok(mut st) = dl_shared.state.lock() {
                     if st.total_len.is_none() {
                         st.total_len = Some(st.data.len() as u64);
+                    }
+                    if dl_gen.load(Ordering::SeqCst) == gen && dl_total_ms.load(Ordering::Relaxed) == 0 {
+                        if let Some(d) = mp3_duration(&st.data, st.total_len) {
+                            dl_total_ms.store(d.as_millis() as u64, Ordering::SeqCst);
+                        }
                     }
                     st.finished = true;
                     dl_shared.cvar.notify_all();
@@ -684,7 +705,7 @@ fn mp3_duration(d: &[u8], total_len: Option<u64>) -> Option<Duration> {
                         return Some(Duration::from_secs_f64(frames * spf / sr as f64));
                     }
                 }
-                let file_len = total_len.unwrap_or(d.len() as u64) as f64;
+                let file_len = total_len? as f64;
                 let bytes = (file_len - i as f64).max(0.0);
                 return Some(Duration::from_secs_f64(bytes * 8.0 / (kbps as f64 * 1000.0)));
             }
@@ -711,5 +732,34 @@ mod tests {
         assert_eq!(n, 512);
         assert_eq!(r.seek(SeekFrom::End(0)).unwrap(), 10 * 1024 * 1024);
         shared.cancel();
+    }
+
+    #[test]
+    fn mp3_duration_handles_large_id3v2_tag() {
+        // Build a fake 100 KB ID3v2 header followed by a valid MPEG1 Layer3 128kbps 44.1kHz frame header
+        let tag_size: usize = 100_000;
+        let mut data = vec![0u8; 10 + tag_size + 512];
+        data[0..3].copy_from_slice(b"ID3");
+        data[3] = 3; // ID3v2.3
+        data[6] = ((tag_size >> 21) & 0x7f) as u8;
+        data[7] = ((tag_size >> 14) & 0x7f) as u8;
+        data[8] = ((tag_size >> 7) & 0x7f) as u8;
+        data[9] = (tag_size & 0x7f) as u8;
+        // MPEG1 (ver=3), Layer3 (layer=1), 128kbps (br_idx=9), 44100Hz (sr_idx=0)
+        let f = 10 + tag_size;
+        data[f] = 0xFF;
+        data[f + 1] = 0xFB;
+        data[f + 2] = 0x90;
+        data[f + 3] = 0x00;
+
+        let shared = StreamShared::new(Some(1_600_000 + (10 + tag_size) as u64));
+        {
+            let mut st = shared.state.lock().unwrap();
+            st.data.extend_from_slice(&data);
+            st.finished = true;
+        }
+        let (head, total) = shared.wait_prebuffer(PREBUFFER_BYTES).unwrap();
+        let dur = mp3_duration(&head, total).expect("should detect duration past 100KB ID3v2");
+        assert!((dur.as_secs() as i64 - 100).abs() <= 1, "expected ~100s, got {:?}", dur);
     }
 }

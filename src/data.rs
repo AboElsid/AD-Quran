@@ -45,6 +45,23 @@ pub fn ar(input: &str) -> String {
     out
 }
 
+/// Formats Arabic countable nouns properly (0, 1, 2, 3..10, 11+).
+pub fn ar_count(n: usize, one: &str, two: &str, plural: &str, singular_acc: &str) -> String {
+    match n {
+        0 => format!("لا توجد {}", plural),
+        1 => one.to_string(),
+        2 => two.to_string(),
+        _ => {
+            let rem = n % 100;
+            if (3..=10).contains(&rem) {
+                format!("{} {}", n, plural)
+            } else {
+                format!("{} {}", n, singular_acc)
+            }
+        }
+    }
+}
+
 pub fn cache_root() -> PathBuf {
     let dir = dirs::cache_dir()
         .unwrap_or_else(|| PathBuf::from("."))
@@ -163,7 +180,7 @@ pub const PODCASTS: &[PodcastSeries] = &[
     PodcastSeries { id: "rss:https://anchor.fm/s/10eee8c48/podcast/rss", title: "الحصن", speaker: "مصطفى حسني", count: 30, cover: "https://is1-ssl.mzstatic.com/image/thumb/Podcasts221/v4/d5/ec/ee/d5ecee56-81ed-6f54-1f66-519ef55a9748/mza_13016277948039698377.jpg/600x600bb.jpg" },
     PodcastSeries { id: "rss:https://anchor.fm/s/f9879e08/podcast/rss", title: "سلسلة الطريق", speaker: "مصطفى حسني", count: 96, cover: "https://is1-ssl.mzstatic.com/image/thumb/Podcasts211/v4/cf/08/8e/cf088e95-f981-3b9f-78cf-8fb9e52db87a/mza_15548057616579459930.jpg/600x600bb.jpg" },
     PodcastSeries { id: "mohammad-hassaan-155-khotab-moassera-almawso3a-alsawteyya-mp3", title: "موسوعة الدروس والخطب", speaker: "الشيخ محمد حسان", count: 156, cover: "https://thumb.wikimedia.org/wikipedia/commons/thumb/6/69/Al_Azhar_Mosque.jpg/500px-Al_Azhar_Mosque.jpg" },
-    PodcastSeries { id: "Qisas_Sahaba", title: "قصص الصحابة", speaker: "سلسلة قصص الصحابة", count: 20, cover: "https://thumb.wikimedia.org/wikipedia/commons/thumb/0/0c/Masjid_Nabawi_The_Prophet%27s_Mosque%2C_Madina.jpg/500px-Masjid_Nabawi_The_Prophet%27s_Mosque%2C_Madina.jpg" },
+    PodcastSeries { id: "Qisas_Sahaba", title: "قصص الصحابة", speaker: "قصص مختارة", count: 20, cover: "https://thumb.wikimedia.org/wikipedia/commons/thumb/0/0c/Masjid_Nabawi_The_Prophet%27s_Mosque%2C_Madina.jpg/500px-Masjid_Nabawi_The_Prophet%27s_Mosque%2C_Madina.jpg" },
     PodcastSeries { id: "3_20251028_202510", title: "قصص الأنبياء", speaker: "الشيخ محمد متولي الشعراوي", count: 43, cover: "https://upload.wikimedia.org/wikipedia/commons/d/da/Sheik_Sharawy.jpg" },
     PodcastSeries { id: "2_20200913_20200913", title: "كأنك تراه", speaker: "د. حازم شومان", count: 29, cover: "https://thumb.wikimedia.org/wikipedia/commons/thumb/8/89/The_Ka%27ba%2C_Great_Mosque_of_Mecca%2C_Saudi_Arabia_%284%29.jpg/500px-The_Ka%27ba%2C_Great_Mosque_of_Mecca%2C_Saudi_Arabia_%284%29.jpg" },
     PodcastSeries { id: "Fi_Dilal_Seera_RagheB_SarjanI_Al_Ahd-maKKi_uP_bY_mUSLEm", title: "في ظلال السيرة (العهد المكي)", speaker: "د. راغب السرجاني", count: 14, cover: "https://thumb.wikimedia.org/wikipedia/commons/thumb/b/b8/Edited_Great_Mosque_of_Mecca1_5-2019-ccsa4.0_%28cropped%29.jpg/500px-Edited_Great_Mosque_of_Mecca1_5-2019-ccsa4.0_%28cropped%29.jpg" },

@@ -17,8 +17,9 @@ use eframe::egui::{
 
 use audio::AudioEngine;
 use data::{
-    ar, fetch_podcast_episodes, load_liked, load_liked_episodes, load_settings, save_liked, save_liked_episodes,
-    save_settings, surah_cover, AppSettings, Episode, ImageStore, LikedEpisode, LikedItem, PODCASTS, RECITERS, SURAHS,
+    ar, ar_count, fetch_podcast_episodes, load_liked, load_liked_episodes, load_settings, save_liked,
+    save_liked_episodes, save_settings, surah_cover, AppSettings, Episode, ImageStore, LikedEpisode, LikedItem,
+    PODCASTS, RECITERS, SURAHS,
 };
 
 const FONT_BYTES: &[u8] = include_bytes!("ui/font.ttf");
@@ -825,7 +826,7 @@ impl AdQuranApp {
             p.rect_stroke(qrect, 14.0, Stroke::new(1.0_f32, Color32::from_white_alpha(18)));
             p.rect_filled(Rect::from_min_size(pos2(qrect.right() - 4.0, qrect.top() + 18.0), vec2(3.0, qrect.height() - 36.0)), 2.0, GOLD);
             txt(&p, pos2(qrect.right() - 18.0, qrect.center().y - 14.0), Align2::RIGHT_CENTER, "إِنَّهُمْ فِتْيَةٌ آمَنُوا بِرَبِّهِمْ وَزِدْنَاهُمْ هُدًى", 14.5, TEXT, 285.0);
-            txt(&p, pos2(qrect.right() - 18.0, qrect.center().y + 18.0), Align2::RIGHT_CENTER, "سورة الكهف · مكية · 110 آية", 12.0, GOLD_HI, 285.0);
+            txt(&p, pos2(qrect.right() - 18.0, qrect.center().y + 18.0), Align2::RIGHT_CENTER, "سورة الكهف · مكية · 110 آيات", 12.0, GOLD_HI, 285.0);
         }
 
         // art
@@ -1376,10 +1377,24 @@ impl AdQuranApp {
                             self.play_surah(rec_idx, next);
                         }
                     }
-                    Track::PodcastEp { pod_idx, .. } => {
+                    Track::PodcastEp { pod_idx, ep_idx, .. } => {
                         self.info_card(ui, "np_info", "السلسلة", PODCASTS[pod_idx].title, false);
                         ui.add_space(10.0);
-                        if self.info_card(ui, "np_next", "الحلقة التالية", "تشغيل الحلقة التالية", true).clicked() {
+                        let next_ep_title = self
+                            .pod_eps
+                            .lock()
+                            .ok()
+                            .and_then(|m| {
+                                m.get(PODCASTS[pod_idx].id).and_then(|v| {
+                                    if v.is_empty() {
+                                        None
+                                    } else {
+                                        Some(v[(ep_idx + 1) % v.len()].name.clone())
+                                    }
+                                })
+                            })
+                            .unwrap_or_else(|| "تشغيل الحلقة التالية".to_string());
+                        if self.info_card(ui, "np_next", "الحلقة التالية", &next_ep_title, true).clicked() {
                             self.play_next();
                         }
                     }
@@ -1634,7 +1649,7 @@ impl AdQuranApp {
         let rects = grid_rects(ui, n, 172.0, 16.0, 8, |cw| cw + 56.0);
         for (i, rect) in rects.iter().enumerate() {
             let pd = &PODCASTS[i];
-            if self.media_card(ui, *rect, ("pd", i), CardArt::Photo(pd.cover, pd.title), pd.title, &format!("{} حلقة", pd.count), GOLD) {
+            if self.media_card(ui, *rect, ("pd", i), CardArt::Photo(pd.cover, pd.title), pd.title, &ar_count(pd.count, "حلقة واحدة", "حلقتان", "حلقات", "حلقة"), GOLD) {
                 self.view = View::Podcast(i);
             }
         }
@@ -1642,7 +1657,7 @@ impl AdQuranApp {
 
     fn ui_reciters(&mut self, ui: &mut egui::Ui) {
         self.ui_chips(ui);
-        self.title_row(ui, "القراء", &format!("{} قارئ", RECITERS.len()));
+        self.title_row(ui, "القراء", &ar_count(RECITERS.len(), "قارئ واحد", "قارئان", "قراء", "قارئاً"));
         let rects = grid_rects(ui, RECITERS.len(), 172.0, 16.0, 8, |cw| cw + 56.0);
         for (i, rect) in rects.iter().enumerate() {
             let r = &RECITERS[i];
@@ -1685,7 +1700,7 @@ impl AdQuranApp {
 
     fn ui_podcasts(&mut self, ui: &mut egui::Ui) {
         self.ui_chips(ui);
-        self.title_row(ui, "بودكاست وقصص", "دروس وقصص الصحابة والسيرة بلهجة مصرية");
+        self.title_row(ui, "بودكاست وقصص", "دروس دينية وقصص الصحابة والسيرة النبوية");
         let rects = grid_rects(ui, PODCASTS.len(), 190.0, 16.0, 6, |cw| cw + 56.0);
         for (i, rect) in rects.iter().enumerate() {
             let pd = &PODCASTS[i];
@@ -1702,7 +1717,7 @@ impl AdQuranApp {
         let eps = self.pod_eps.lock().ok().and_then(|m| m.get(pd.id).cloned());
         let has = eps.as_ref().map(|l| !l.is_empty()).unwrap_or(false);
         let acts: &[(&str, bool, bool)] = if has { &[("تشغيل الحلقة الأولى", true, true)] } else { &[] };
-        if self.banner(ui, 232.0, Art::Photo(pd.cover, pd.title, false), &kicker, pd.title, &format!("{} حلقة", pd.count), WINE, acts).is_some() {
+        if self.banner(ui, 232.0, Art::Photo(pd.cover, pd.title, false), &kicker, pd.title, &ar_count(pd.count, "حلقة واحدة", "حلقتان", "حلقات", "حلقة"), WINE, acts).is_some() {
             self.play_episode(idx, 0);
         }
         ui.add_space(22.0);
@@ -1734,15 +1749,20 @@ impl AdQuranApp {
 
     fn ui_liked(&mut self, ui: &mut egui::Ui) {
         let count = match (self.liked.len(), self.liked_eps.len()) {
-            (s, 0) => format!("{} سورة", s),
-            (0, e) => format!("{} حلقة بودكاست", e),
-            (s, e) => format!("{} سورة · {} حلقة بودكاست", s, e),
+            (0, 0) => "لا توجد عناصر محفوظة".to_string(),
+            (s, 0) => ar_count(s, "سورة واحدة", "سورتان", "سور", "سورة"),
+            (0, e) => ar_count(e, "حلقة واحدة", "حلقتان", "حلقات", "حلقة"),
+            (s, e) => format!(
+                "{} · {}",
+                ar_count(s, "سورة واحدة", "سورتان", "سور", "سورة"),
+                ar_count(e, "حلقة واحدة", "حلقتان", "حلقات", "حلقة"),
+            ),
         };
         let first_surah = self.liked.first().map(|x| (RECITERS.iter().position(|r| r.id == x.rec_id).unwrap_or(0), x.num));
         let first_ep = self.liked_eps.first().cloned();
         let has_any = first_surah.is_some() || first_ep.is_some();
         let acts: &[(&str, bool, bool)] = if has_any { &[("تشغيل الكل", true, true)] } else { &[] };
-        if self.banner(ui, 232.0, Art::Heart, "قائمة تشغيل", "المفضلة", &count, Color32::from_rgb(92, 22, 40), acts).is_some() {
+        if self.banner(ui, 232.0, Art::Heart, "مكتبتك الخاصة", "المفضلة", &count, Color32::from_rgb(92, 22, 40), acts).is_some() {
             if let Some((ri, n)) = first_surah {
                 self.play_surah(ri, n);
             } else if let Some(ep) = first_ep {
@@ -1831,7 +1851,7 @@ impl AdQuranApp {
 
     fn ui_settings(&mut self, ui: &mut egui::Ui) {
         self.title_row(ui, "الإعدادات", "خصّص تجربة الاستماع");
-        if toggle_row(ui, "تنقية الصوت القديم", "إزالة الوشّ والهمهمة وتوضيح نبرة الصوت لحظياً", &mut self.settings.enhance) {
+        if toggle_row(ui, "تنقية الصوت وإزالة الضوضاء", "عزل الوشّ والهمهمة وتوضيح الصوت البشري لحظياً", &mut self.settings.enhance) {
             self.audio.enhance.store(self.settings.enhance, Ordering::SeqCst);
             save_settings(&self.settings);
         }
@@ -1879,8 +1899,8 @@ impl AdQuranApp {
         let p = ui.painter().clone();
         p.rect_filled(rect, 18.0, CARD);
         txt(&p, pos2(rect.right() - 24.0, rect.center().y - 12.0), Align2::RIGHT_CENTER, "الصور المحفوظة", 16.5, TEXT, rect.width() - 220.0);
-        txt(&p, pos2(rect.right() - 24.0, rect.center().y + 13.0), Align2::RIGHT_CENTER, &format!("{} صورة على جهازك", self.images.cached_count()), 13.0, MUTED, rect.width() - 220.0);
-        let (resp, _) = pill_abs(ui, rect.left() + 170.0, rect.center().y, "مسح الكاش", false, false);
+        txt(&p, pos2(rect.right() - 24.0, rect.center().y + 13.0), Align2::RIGHT_CENTER, &format!("{} محفوظة على جهازك", ar_count(self.images.cached_count(), "صورة واحدة", "صورتان", "صور", "صورة")), 13.0, MUTED, rect.width() - 220.0);
+        let (resp, _) = pill_abs(ui, rect.left() + 170.0, rect.center().y, "مسح الذاكرة المؤقتة", false, false);
         if resp.clicked() {
             self.images.clear_cache();
         }
