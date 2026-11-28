@@ -1638,8 +1638,7 @@ impl AdQuranApp {
             let is_active = idx == active_idx;
             let is_past = idx < active_idx;
             let mkey = format!("mini_{}_{}", num, item.number);
-            let mtext = format!("{} ﴿{}﴾", item.text, mushaf::to_arabic_digits(item.number));
-            if let Some((tid, msz)) = self.mushaf.render_block(ctx, &mkey, &mtext, 16.0, text_w, false) {
+            if let Some((tid, msz)) = self.mushaf.render_block(ctx, &mkey, &item.text, 16.0, text_w, false) {
                 let avail_h = (bottom_limit - y).max(0.0);
                 let draw_h = msz.y.min(avail_h);
                 if draw_h < 18.0 {
@@ -2203,8 +2202,7 @@ impl AdQuranApp {
             let is_past = active_ayah > 0 && item.number < active_ayah;
 
             let ayah_size = 32.0_f32;
-            let display_text = format!("{} ﴿{}﴾", item.text, mushaf::to_arabic_digits(item.number));
-            let mushaf_lines = mushaf::wrap_mushaf_lines(&display_text, ayah_size, col_w - 12.0);
+            let mushaf_lines = mushaf::wrap_mushaf_lines(&item.text, ayah_size, col_w - 12.0);
             let ayah_h = ayah_size * 0.45 + mushaf_lines.len().max(1) as f32 * (ayah_size * 2.15) + ayah_size * 0.55;
 
             let show_tafsir = matches!(self.lyrics_mode, LyricsMode::Tafsir | LyricsMode::Both) && !item.tafsir.is_empty();
@@ -2239,7 +2237,7 @@ impl AdQuranApp {
                 };
                 let acol = mix(base_col, Color32::WHITE, t * 0.85);
                 let key = format!("a_{}_{}", num, item.number);
-                if let Some((tid, msz)) = self.mushaf.render_block(ctx, &key, &display_text, ayah_size, col_w, false) {
+                if let Some((tid, msz)) = self.mushaf.render_block(ctx, &key, &item.text, ayah_size, col_w, false) {
                     let img_r = Rect::from_min_size(pos2(col_rect.right() - msz.x, col_rect.top()), msz);
                     egui::Image::new((tid, msz)).tint(acol).paint_at(ui, img_r);
                 }
