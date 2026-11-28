@@ -415,30 +415,32 @@ pub fn import_backup() -> Result<(BackupBundle, PathBuf), String> {
     Ok((b, path))
 }
 
-/// Normalizes whitespace and strips leading Basmalah from Ayah 1 (except Surah 1 & 9).
+/// Normalizes whitespace and strips leading Basmalah (both plain & Uthmani) from Ayah 1 (except Surah 1 & 9).
 pub fn clean_ayah_text(surah_num: usize, ayah_num: usize, raw: &str) -> String {
-    let mut s = raw
-        .trim_start_matches('\u{feff}')
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
-    if ayah_num == 1 && surah_num != 1 && surah_num != 9 {
-        const BASMALAH: &str = "بسم الله الرحمن الرحيم";
-        if let Some(rest) = s.strip_prefix(BASMALAH) {
-            let trimmed = rest.trim();
-            if !trimmed.is_empty() {
-                s = trimmed.to_string();
-            }
+    let words: Vec<&str> = raw.trim_start_matches('\u{feff}').split_whitespace().collect();
+    if ayah_num == 1 && surah_num != 1 && surah_num != 9 && words.len() > 4 {
+        let norm = |w: &str| -> String {
+            w.chars()
+                .filter(|&c| !is_harakah(c))
+                .map(|c| if c == '\u{0671}' { 'ا' } else { c }) // ٱ -> ا
+                .collect()
+        };
+        if norm(words[0]) == "بسم"
+            && norm(words[1]) == "الله"
+            && norm(words[2]) == "الرحمن"
+            && norm(words[3]) == "الرحيم"
+        {
+            return words[4..].join(" ");
         }
     }
-    s
+    words.join(" ")
 }
 
-/// Fetches verified Quran text + Tafsir Muyassar + Sahih International English (cached locally).
+/// Fetches verified Uthmani Quran text (with full Tashkeel) + Tafsir Muyassar + Sahih International English.
 pub fn fetch_surah_ayahs(num: usize) -> Vec<AyahItem> {
     let dir = cache_root().join("surah_data");
     let _ = std::fs::create_dir_all(&dir);
-    let cache_file = dir.join(format!("{:03}.json", num));
+    let cache_file = dir.join(format!("uthmani_{:03}.json", num));
     if let Ok(s) = std::fs::read_to_string(&cache_file) {
         if let Ok(mut v) = serde_json::from_str::<Vec<AyahItem>>(&s) {
             if !v.is_empty() {
@@ -449,7 +451,7 @@ pub fn fetch_surah_ayahs(num: usize) -> Vec<AyahItem> {
             }
         }
     }
-    let url = format!("https://api.alquran.cloud/v1/surah/{}/editions/quran-simple-clean,ar.muyassar,en.sahih", num);
+    let url = format!("https://api.alquran.cloud/v1/surah/{}/editions/quran-uthmani,ar.muyassar,en.sahih", num);
     let Ok(resp) = ureq::get(&url).set("User-Agent", "AD-Quran/2.0").call() else { return Vec::new(); };
     let Ok(val) = resp.into_json::<serde_json::Value>() else { return Vec::new(); };
     let Some(editions) = val.get("data").and_then(|d| d.as_array()) else { return Vec::new(); };

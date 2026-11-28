@@ -3,6 +3,7 @@
 mod audio;
 mod data;
 mod discord;
+mod mushaf;
 mod updater;
 
 use std::cell::RefCell;
@@ -548,6 +549,7 @@ struct AdQuranApp {
     timing_loading: Arc<Mutex<HashMap<(u32, usize), bool>>>,
     last_active_ayah: usize,
     backup_msg: Option<(String, bool)>,
+    mushaf: mushaf::MushafRenderer,
     images: ImageStore,
     logo_tex: Option<egui::TextureHandle>,
     audio: AudioEngine,
@@ -625,6 +627,7 @@ impl AdQuranApp {
             timing_loading: Arc::new(Mutex::new(HashMap::new())),
             last_active_ayah: 0,
             backup_msg: None,
+            mushaf: mushaf::MushafRenderer::new(),
             images: ImageStore::new(),
             logo_tex,
             audio,
@@ -1622,58 +1625,51 @@ impl AdQuranApp {
             .min(list.len().saturating_sub(1));
 
         let start = active_idx.saturating_sub(1);
-        let end = (start + 4).min(list.len());
-        let text_w = w - 32.0;
-        let mut y = rect.top() + 48.0;
-        let bottom_limit = rect.bottom() - 14.0;
+        let end = (start + 3).min(list.len());
+        let text_w = w - 28.0;
+        let mut y = rect.top() + 44.0;
+        let bottom_limit = rect.bottom() - 10.0;
 
         for idx in start..end {
-            if y + 22.0 > bottom_limit {
+            if y + 26.0 > bottom_limit {
                 break;
             }
             let item = &list[idx];
             let is_active = idx == active_idx;
             let is_past = idx < active_idx;
-            let size = if is_active { 16.5 } else { 15.0 };
-            let lines = wrap_lines(&p, &item.text, size, text_w, true);
-            let max_lines = if is_active { 3 } else { 2 };
-            let shown = lines.len().min(max_lines);
-            let lh = if is_active { 24.0 } else { 21.0 };
-            let block_h = shown as f32 * lh;
-            let row_r = Rect::from_min_size(pos2(rect.left() + 12.0, y), vec2(w - 24.0, block_h));
-            let rresp = click(ui, row_r, ("m_ayah", num, item.number));
-            let rt = hov(ui, &rresp);
-
-            let base_col = if is_active {
-                Color32::WHITE
-            } else if is_past {
-                Color32::from_rgba_unmultiplied(255, 255, 255, 130)
-            } else {
-                Color32::from_rgba_unmultiplied(245, 215, 224, 110)
-            };
-            let col = mix(base_col, Color32::WHITE, rt * 0.7);
-            for (li, line) in lines.iter().take(shown).enumerate() {
-                if y + lh > bottom_limit + 4.0 {
+            let mkey = format!("mini_{}_{}", num, item.number);
+            let mtext = format!("{} ﴿{}﴾", item.text, mushaf::to_arabic_digits(item.number));
+            if let Some((tid, msz)) = self.mushaf.render_block(ctx, &mkey, &mtext, 16.0, text_w, false) {
+                let avail_h = (bottom_limit - y).max(0.0);
+                let draw_h = msz.y.min(avail_h);
+                if draw_h < 18.0 {
                     break;
                 }
-                let tr = txt(&p, pos2(rect.right() - 16.0, y + lh * 0.5), Align2::RIGHT_CENTER, line, size, col, text_w + 4.0);
-                if rt > 0.2 {
-                    p.line_segment([pos2(tr.left(), tr.bottom() + 1.0), pos2(tr.right(), tr.bottom() + 1.0)], Stroke::new(1.0_f32, col.gamma_multiply(0.6 * rt)));
-                }
-                if li + 1 == shown && lines.len() > shown {
-                    // subtle ellipsis handled by max_lines
-                }
-                y += lh;
-            }
-            if rresp.clicked() {
-                if let Some(ts) = timings.as_ref() {
-                    if let Some(tm) = ts.iter().find(|x| x.ayah == item.number) {
-                        self.audio.seek_secs(tm.start_ms as f32 / 1000.0);
-                        self.last_active_ayah = item.number;
+                let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, (draw_h / msz.y).clamp(0.0, 1.0)));
+                let row_r = Rect::from_min_size(pos2(rect.right() - 14.0 - msz.x, y), vec2(msz.x, draw_h));
+                let rresp = click(ui, row_r, ("m_ayah", num, item.number));
+                let rt = hov(ui, &rresp);
+
+                let base_col = if is_active {
+                    Color32::WHITE
+                } else if is_past {
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 130)
+                } else {
+                    Color32::from_rgba_unmultiplied(245, 215, 224, 110)
+                };
+                let col = mix(base_col, Color32::WHITE, rt * 0.7);
+                egui::Image::new((tid, msz)).uv(uv).tint(col).paint_at(ui, row_r);
+
+                if rresp.clicked() {
+                    if let Some(ts) = timings.as_ref() {
+                        if let Some(tm) = ts.iter().find(|x| x.ayah == item.number) {
+                            self.audio.seek_secs(tm.start_ms as f32 / 1000.0);
+                            self.last_active_ayah = item.number;
+                        }
                     }
                 }
+                y += draw_h + 6.0;
             }
-            y += 10.0;
         }
     }
 
@@ -2187,19 +2183,17 @@ impl AdQuranApp {
 
         ui.add_space(24.0);
 
-        // Standalone centered Basmalah header for every Surah except Al-Fatihah (1) and At-Tawbah (9)
+        // Standalone centered Basmalah header (HarfBuzz + Amiri Quran Uthmani)
         if num != 1 && num != 9 {
-            let (br, _) = ui.allocate_exact_size(vec2(avail_w, 56.0), Sense::hover());
-            txt(
-                &ui.painter().clone(),
-                br.center(),
-                Align2::CENTER_CENTER,
-                "بسم الله الرحمن الرحيم",
-                26.0,
-                Color32::from_rgba_unmultiplied(255, 224, 228, 225),
-                col_w,
-            );
-            ui.add_space(18.0);
+            let basmalah = "بِسْمِ ٱللَّهِ ٱلرَّحْمَٰنِ ٱلرَّحِيمِ";
+            if let Some((tid, bsz)) = self.mushaf.render_block(ctx, "basmalah", basmalah, 30.0, col_w, true) {
+                let (br, _) = ui.allocate_exact_size(vec2(avail_w, bsz.y), Sense::hover());
+                let img_r = Rect::from_center_size(br.center(), bsz);
+                egui::Image::new((tid, bsz))
+                    .tint(Color32::from_rgba_unmultiplied(255, 224, 228, 235))
+                    .paint_at(ui, img_r);
+            }
+            ui.add_space(14.0);
         } else {
             ui.add_space(16.0);
         }
@@ -2208,22 +2202,22 @@ impl AdQuranApp {
             let is_active = active_ayah == item.number || (!has_sync && item.number == 1);
             let is_past = active_ayah > 0 && item.number < active_ayah;
 
-            let ayah_size = if is_active { 34.0 } else { 30.0 };
-            let ayah_lh = if is_active { 54.0 } else { 48.0 };
-            let display_text = format!("{}  ({})", item.text, item.number);
-            let ayah_lines = wrap_lines(&p_measure, &display_text, ayah_size, col_w, true);
+            let ayah_size = 32.0_f32;
+            let display_text = format!("{} ﴿{}﴾", item.text, mushaf::to_arabic_digits(item.number));
+            let mushaf_lines = mushaf::wrap_mushaf_lines(&display_text, ayah_size, col_w - 12.0);
+            let ayah_h = ayah_size * 0.45 + mushaf_lines.len().max(1) as f32 * (ayah_size * 2.15) + ayah_size * 0.55;
 
             let show_tafsir = matches!(self.lyrics_mode, LyricsMode::Tafsir | LyricsMode::Both) && !item.tafsir.is_empty();
             let show_en = matches!(self.lyrics_mode, LyricsMode::English | LyricsMode::Both) && !item.en.is_empty();
             let tafsir_lines = if show_tafsir { wrap_lines(&p_measure, &item.tafsir, 15.5, col_w, true) } else { vec![] };
             let en_lines = if show_en { wrap_lines(&p_measure, &item.en, 14.5, col_w, false) } else { vec![] };
 
-            let mut h = ayah_lines.len().max(1) as f32 * ayah_lh + 8.0;
+            let mut h = ayah_h + 4.0;
             if !tafsir_lines.is_empty() {
-                h += 8.0 + tafsir_lines.len() as f32 * 25.0;
+                h += 6.0 + tafsir_lines.len() as f32 * 25.0;
             }
             if !en_lines.is_empty() {
-                h += 8.0 + en_lines.len() as f32 * 22.0;
+                h += 6.0 + en_lines.len() as f32 * 22.0;
             }
 
             let (full_row, _) = ui.allocate_exact_size(vec2(avail_w, h), Sense::hover());
@@ -2236,7 +2230,6 @@ impl AdQuranApp {
             }
 
             if ui.is_rect_visible(full_row) {
-                let p = ui.painter().clone();
                 let base_col = if is_active {
                     Color32::WHITE
                 } else if is_past {
@@ -2245,21 +2238,18 @@ impl AdQuranApp {
                     Color32::from_rgba_unmultiplied(245, 215, 224, 98)
                 };
                 let acol = mix(base_col, Color32::WHITE, t * 0.85);
-                let rx = col_rect.right();
-                let mut y = col_rect.top();
-
-                for line in &ayah_lines {
-                    let tr = txt(&p, pos2(rx, y + ayah_lh * 0.48), Align2::RIGHT_CENTER, line, ayah_size, acol, col_w + 12.0);
-                    if t > 0.15 {
-                        p.line_segment(
-                            [pos2(tr.left(), tr.bottom() + 2.0), pos2(tr.right(), tr.bottom() + 2.0)],
-                            Stroke::new(1.5_f32, Color32::from_white_alpha((120.0 * t) as u8)),
-                        );
-                    }
-                    y += ayah_lh;
+                let key = format!("a_{}_{}", num, item.number);
+                if let Some((tid, msz)) = self.mushaf.render_block(ctx, &key, &display_text, ayah_size, col_w, false) {
+                    let img_r = Rect::from_min_size(pos2(col_rect.right() - msz.x, col_rect.top()), msz);
+                    egui::Image::new((tid, msz)).tint(acol).paint_at(ui, img_r);
                 }
+
+                let p = ui.painter().clone();
+                let rx = col_rect.right();
+                let mut y = col_rect.top() + ayah_h;
+
                 if !tafsir_lines.is_empty() {
-                    y += 8.0;
+                    y += 6.0;
                     let tcol = if is_active {
                         Color32::from_rgba_unmultiplied(255, 232, 236, 205)
                     } else {
@@ -2271,7 +2261,7 @@ impl AdQuranApp {
                     }
                 }
                 if !en_lines.is_empty() {
-                    y += 8.0;
+                    y += 6.0;
                     let ecol = if is_active {
                         Color32::from_rgba_unmultiplied(255, 196, 204, 215)
                     } else {
@@ -2293,7 +2283,7 @@ impl AdQuranApp {
                     }
                 }
             }
-            ui.add_space(22.0);
+            ui.add_space(16.0);
         }
 
         ui.add_space(120.0);
