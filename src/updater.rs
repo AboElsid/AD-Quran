@@ -122,7 +122,7 @@ impl Updater {
                 .is_some();
             if ok {
                 let _ = std::process::Command::new(&tmp)
-                    .args(["/VERYSILENT", "/CLOSEAPPLICATIONS", "/RESTARTAPPLICATIONS"])
+                    .args(["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/CLOSEAPPLICATIONS"])
                     .spawn();
                 std::process::exit(0);
             } else {
