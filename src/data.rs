@@ -349,13 +349,82 @@ pub struct AppSettings {
     pub last_rec_idx: usize,
     #[serde(default = "default_surah")]
     pub last_surah: usize,
+    #[serde(default)]
+    pub mono: bool,
+    #[serde(default)]
+    pub eq_enabled: bool,
+    #[serde(default = "default_eq")]
+    pub eq_gains: [f32; 6],
+    #[serde(default = "default_zoom")]
+    pub zoom: f32,
+    #[serde(default = "default_mushaf_size")]
+    pub mushaf_size: f32,
+    #[serde(default = "default_true")]
+    pub show_now_panel: bool,
 }
 
 fn default_true() -> bool { true }
 fn default_surah() -> usize { 18 }
+fn default_eq() -> [f32; 6] { [0.0; 6] }
+fn default_zoom() -> f32 { 1.0 }
+fn default_mushaf_size() -> f32 { 32.0 }
 
 impl Default for AppSettings {
-    fn default() -> Self { Self { enhance: false, autoplay: true, discord_rpc: true, last_rec_idx: 0, last_surah: 18 } }
+    fn default() -> Self {
+        Self {
+            enhance: false,
+            autoplay: true,
+            discord_rpc: true,
+            last_rec_idx: 0,
+            last_surah: 18,
+            mono: false,
+            eq_enabled: false,
+            eq_gains: [0.0; 6],
+            zoom: 1.0,
+            mushaf_size: 32.0,
+            show_now_panel: true,
+        }
+    }
+}
+
+pub fn dir_size_bytes(dir: &std::path::Path) -> u64 {
+    let Ok(rd) = std::fs::read_dir(dir) else { return 0; };
+    let mut total = 0u64;
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            total += dir_size_bytes(&p);
+        } else if let Ok(m) = entry.metadata() {
+            total += m.len();
+        }
+    }
+    total
+}
+
+pub fn format_size_mb(bytes: u64) -> String {
+    if bytes < 1024 * 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    }
+}
+
+pub fn offline_audio_bytes() -> u64 {
+    dir_size_bytes(&cache_root().join("audio_cache"))
+}
+
+pub fn clear_offline_audio() {
+    let dir = cache_root().join("audio_cache");
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::create_dir_all(&dir);
+}
+
+pub fn temp_cache_bytes() -> u64 {
+    let r = cache_root();
+    dir_size_bytes(&r.join("img_cache"))
+        + dir_size_bytes(&r.join("podcasts"))
+        + dir_size_bytes(&r.join("surah_data"))
+        + dir_size_bytes(&r.join("ayat_timing"))
 }
 
 pub fn load_settings() -> AppSettings {

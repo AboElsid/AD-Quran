@@ -18,10 +18,11 @@ use eframe::egui::{
 
 use audio::AudioEngine;
 use data::{
-    ar, ar_count, export_backup, fetch_ayat_timing, fetch_podcast_episodes, fetch_surah_ayahs, import_backup,
-    load_liked, load_liked_episodes, load_progress, load_settings, save_liked, save_liked_episodes, save_progress,
-    save_settings, surah_cover, AppSettings, AyahItem, AyahTiming, BackupBundle, Episode, ImageStore, LikedEpisode,
-    LikedItem, PODCASTS, RECITERS, SURAHS,
+    ar, ar_count, cache_root, clear_offline_audio, export_backup, fetch_ayat_timing, fetch_podcast_episodes,
+    fetch_surah_ayahs, format_size_mb, import_backup, load_liked, load_liked_episodes, load_progress, load_settings,
+    offline_audio_bytes, save_liked, save_liked_episodes, save_progress, save_settings, surah_cover, temp_cache_bytes,
+    AppSettings, AyahItem, AyahTiming, BackupBundle, Episode, ImageStore, LikedEpisode, LikedItem, PODCASTS, RECITERS,
+    SURAHS,
 };
 
 const FONT_BYTES: &[u8] = include_bytes!("ui/font.ttf");
@@ -631,7 +632,7 @@ impl AdQuranApp {
             Some(cc.egui_ctx.load_texture("ad_logo", egui::ColorImage::from_rgba_premultiplied([w as usize, h as usize], pixmap.data()), egui::TextureOptions::LINEAR))
         });
         let settings = load_settings();
-        let audio = AudioEngine::new(settings.enhance);
+        let audio = AudioEngine::new(settings.enhance, settings.mono, settings.eq_enabled, settings.eq_gains);
         let active_rec = settings.last_rec_idx.min(RECITERS.len().saturating_sub(1));
         Self {
             view: View::Home,
@@ -1163,6 +1164,31 @@ impl AdQuranApp {
 // ───────────────────────────── Frame ─────────────────────────────
 impl eframe::App for AdQuranApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // Apply saved UI zoom factor & Ctrl +/-/0 zoom shortcuts
+        let desired_zoom = self.settings.zoom.clamp(0.85, 1.25);
+        if (ctx.zoom_factor() - desired_zoom).abs() > 0.005 {
+            ctx.set_zoom_factor(desired_zoom);
+        }
+        let (ctrl_plus, ctrl_minus, ctrl_zero) = ctx.input(|i| {
+            let c = i.modifiers.ctrl;
+            (
+                c && (i.key_pressed(egui::Key::Plus) || i.key_pressed(egui::Key::Equals)),
+                c && i.key_pressed(egui::Key::Minus),
+                c && i.key_pressed(egui::Key::Num0),
+            )
+        });
+        if ctrl_plus || ctrl_minus || ctrl_zero {
+            self.settings.zoom = if ctrl_zero {
+                1.0
+            } else if ctrl_plus {
+                (self.settings.zoom + 0.05).clamp(0.85, 1.25)
+            } else {
+                (self.settings.zoom - 0.05).clamp(0.85, 1.25)
+            };
+            ctx.set_zoom_factor(self.settings.zoom);
+            save_settings(&self.settings);
+        }
+
         // Sleep timer check
         if let Some(until) = self.sleep_until {
             if std::time::Instant::now() >= until {
@@ -1534,7 +1560,7 @@ impl AdQuranApp {
 
     fn now_panel(&mut self, ctx: &egui::Context) {
         let Some(track) = self.track.clone() else { return };
-        if self.view == View::Lyrics || ctx.screen_rect().width() < 1100.0 {
+        if !self.settings.show_now_panel || self.view == View::Lyrics || ctx.screen_rect().width() < 1100.0 {
             return;
         }
         egui::SidePanel::left("now_panel")
@@ -2242,7 +2268,7 @@ impl AdQuranApp {
             let is_active = active_ayah == item.number || (!has_sync && item.number == 1);
             let is_past = active_ayah > 0 && item.number < active_ayah;
 
-            let ayah_size = 32.0_f32;
+            let ayah_size = self.settings.mushaf_size.clamp(24.0, 42.0);
             let mushaf_lines = mushaf::wrap_mushaf_lines(&item.text, ayah_size, col_w - 12.0);
             let ayah_h = ayah_size * 0.45 + mushaf_lines.len().max(1) as f32 * (ayah_size * 2.15) + ayah_size * 0.55;
 
@@ -2367,120 +2393,380 @@ impl AdQuranApp {
     }
 
     fn ui_settings(&mut self, ui: &mut egui::Ui) {
-        self.title_row(ui, "الإعدادات", "خصّص تجربة الاستماع");
-        if toggle_row(ui, "تنقية الصوت وإزالة الضوضاء", "عزل الوشّ والهمهمة وتوضيح الصوت البشري لحظياً", &mut self.settings.enhance) {
-            self.audio.enhance.store(self.settings.enhance, Ordering::SeqCst);
-            save_settings(&self.settings);
-        }
-        ui.add_space(12.0);
-        if toggle_row(ui, "التشغيل التلقائي", "تشغيل السورة أو الحلقة التالية عند انتهاء الحالية", &mut self.settings.autoplay) {
-            save_settings(&self.settings);
-        }
-        ui.add_space(12.0);
-        if toggle_row(ui, "إظهار الاستماع على ديسكورد", "يعرض السورة والقارئ الحالي في بروفايلك على Discord", &mut self.settings.discord_rpc) {
-            save_settings(&self.settings);
-            self.sync_discord();
-        }
-        ui.add_space(12.0);
-        // Playback speed card
-        let (srect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 82.0), Sense::hover());
-        let sp = ui.painter().clone();
-        sp.rect_filled(srect, 18.0, CARD);
-        txt(&sp, pos2(srect.right() - 24.0, srect.center().y - 12.0), Align2::RIGHT_CENTER, "سرعة التشغيل", 16.5, TEXT, srect.width() - 280.0);
-        txt(&sp, pos2(srect.right() - 24.0, srect.center().y + 13.0), Align2::RIGHT_CENTER, &format!("السرعة الحالية: {}x (مفيدة للبودكاست والدروس)", self.audio.speed), 13.0, MUTED, srect.width() - 280.0);
-        let (sbtn, _) = pill_abs(ui, srect.left() + 140.0, srect.center().y, &format!("{}x", self.audio.speed), true, false);
-        if sbtn.clicked() { self.audio.cycle_speed(); }
-        ui.add_space(12.0);
-        // Sleep timer card
-        let (trect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 82.0), Sense::hover());
-        let tp = ui.painter().clone();
-        tp.rect_filled(trect, 18.0, CARD);
-        let t_sub = if let Some(u) = self.sleep_until {
-            let rem = u.saturating_duration_since(std::time::Instant::now()).as_secs();
-            format!("الإيقاف التلقائي بعد {:02}:{:02}", rem / 60, rem % 60)
-        } else {
-            "إيقاف التلاوة تلقائياً بعد وقت محدد".to_string()
-        };
-        txt(&tp, pos2(trect.right() - 24.0, trect.center().y - 12.0), Align2::RIGHT_CENTER, "مؤقت النوم", 16.5, TEXT, trect.width() - 340.0);
-        txt(&tp, pos2(trect.right() - 24.0, trect.center().y + 13.0), Align2::RIGHT_CENTER, &t_sub, 13.0, if self.sleep_until.is_some() { GOLD_HI } else { MUTED }, trect.width() - 340.0);
-        let mut lx = trect.left() + 84.0;
-        for (lbl, mins) in [("إيقاف", 0u64), ("15 د", 15), ("30 د", 30), ("60 د", 60)] {
-            let (r, _) = pill_abs(ui, lx, trect.center().y, lbl, mins > 0 && self.sleep_until.is_some(), false);
-            if r.clicked() {
-                self.sleep_until = if mins == 0 { None } else { Some(std::time::Instant::now() + std::time::Duration::from_secs(mins * 60)) };
+        let avail_w = ui.available_width();
+        let col_w = avail_w.min(760.0);
+        let pad_x = ((avail_w - col_w) * 0.5).max(0.0);
+
+        ui.horizontal(|ui| {
+            if pad_x > 0.0 {
+                ui.add_space(pad_x);
             }
-            lx += 78.0;
-        }
-        ui.add_space(12.0);
-        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 82.0), Sense::hover());
-        let p = ui.painter().clone();
-        p.rect_filled(rect, 18.0, CARD);
-        txt(&p, pos2(rect.right() - 24.0, rect.center().y - 12.0), Align2::RIGHT_CENTER, "الصور المحفوظة", 16.5, TEXT, rect.width() - 220.0);
-        txt(&p, pos2(rect.right() - 24.0, rect.center().y + 13.0), Align2::RIGHT_CENTER, &format!("{} محفوظة على جهازك", ar_count(self.images.cached_count(), "صورة واحدة", "صورتان", "صور", "صورة")), 13.0, MUTED, rect.width() - 220.0);
-        let (resp, _) = pill_abs(ui, rect.left() + 170.0, rect.center().y, "مسح الذاكرة المؤقتة", false, false);
-        if resp.clicked() {
-            self.images.clear_cache();
-        }
-        ui.add_space(12.0);
-        // Backup & Sync (Export / Import JSON)
-        let (brect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 88.0), Sense::hover());
-        let bp = ui.painter().clone();
-        bp.rect_filled(brect, 18.0, CARD);
-        txt(&bp, pos2(brect.right() - 24.0, brect.center().y - 14.0), Align2::RIGHT_CENTER, "النسخ الاحتياطي والمزامنة (JSON)", 16.5, TEXT, brect.width() - 320.0);
-        let bsub = match &self.backup_msg {
-            Some((m, _)) => m.as_str(),
-            None => "تصدير أو استيراد المفضلة وتقدم الاستماع في ملف AD-Quran-Backup.json على سطح المكتب",
-        };
-        let bcol = match &self.backup_msg {
-            Some((_, true)) => GOLD_HI,
-            Some((_, false)) => ROSE,
-            None => MUTED,
-        };
-        txt(&bp, pos2(brect.right() - 24.0, brect.center().y + 14.0), Align2::RIGHT_CENTER, bsub, 12.5, bcol, brect.width() - 320.0);
-        let (ebtn, _) = pill_abs(ui, brect.left() + 142.0, brect.center().y, "تصدير نسخة", true, false);
-        if ebtn.clicked() {
-            self.save_current_progress(true);
-            let bundle = BackupBundle {
-                settings: self.settings.clone(),
-                liked: self.liked.clone(),
-                liked_eps: self.liked_eps.clone(),
-                progress: self.progress.clone(),
-            };
-            self.backup_msg = match export_backup(&bundle) {
-                Ok(_) => Some(("تم حفظ النسخة الاحتياطية بنجاح على سطح المكتب (AD-Quran-Backup.json)".to_string(), true)),
-                Err(e) => Some((format!("فشل التصدير: {}", e), false)),
-            };
-        }
-        let (ibtn, _) = pill_abs(ui, brect.left() + 286.0, brect.center().y, "استيراد نسخة", false, false);
-        if ibtn.clicked() {
-            self.backup_msg = match import_backup() {
-                Ok((b, _)) => {
-                    self.settings = b.settings;
-                    self.liked = b.liked;
-                    self.liked_eps = b.liked_eps;
-                    self.progress = b.progress;
+            ui.vertical(|ui| {
+                ui.set_width(col_w);
+
+                // Page header
+                let (hrect, _) = ui.allocate_exact_size(vec2(col_w, 58.0), Sense::hover());
+                let hp = ui.painter().clone();
+                txt(&hp, pos2(hrect.right(), hrect.center().y - 10.0), Align2::RIGHT_CENTER, "الإعدادات", 30.0, TEXT, col_w);
+                txt(&hp, pos2(hrect.right(), hrect.center().y + 20.0), Align2::RIGHT_CENTER, "خصّص الصوت والعرض والتخزين لتجربة استماع مثالية", 13.5, MUTED, col_w);
+                ui.add_space(10.0);
+
+                // Local helpers for clean Spotify-style sections & borderless rows
+                let section_hdr = |ui: &mut egui::Ui, title: &str, top_div: bool| {
+                    if top_div {
+                        ui.add_space(10.0);
+                        let (dr, _) = ui.allocate_exact_size(vec2(col_w, 1.0), Sense::hover());
+                        ui.painter().rect_filled(dr, 0.0, Color32::from_white_alpha(16));
+                        ui.add_space(14.0);
+                    } else {
+                        ui.add_space(6.0);
+                    }
+                    let (sr, _) = ui.allocate_exact_size(vec2(col_w, 28.0), Sense::hover());
+                    txt(&ui.painter().clone(), sr.right_center(), Align2::RIGHT_CENTER, title, 16.5, TEXT, col_w);
+                    ui.add_space(4.0);
+                };
+
+                let flat_toggle = |ui: &mut egui::Ui, title: &str, desc: &str, val: &mut bool| -> bool {
+                    let (rect, _) = ui.allocate_exact_size(vec2(col_w, 56.0), Sense::hover());
+                    let resp = click(ui, rect, ("stog", title));
+                    let t = hov(ui, &resp);
+                    let p = ui.painter().clone();
+                    if t > 0.01 {
+                        p.rect_filled(rect, 10.0, Color32::from_white_alpha((10.0 * t) as u8));
+                    }
+                    txt(&p, pos2(rect.right() - 6.0, rect.center().y - 10.0), Align2::RIGHT_CENTER, title, 14.5, TEXT, col_w - 90.0);
+                    txt(&p, pos2(rect.right() - 6.0, rect.center().y + 11.0), Align2::RIGHT_CENTER, desc, 12.5, MUTED, col_w - 90.0);
+                    let on = ui.ctx().animate_bool_with_time(resp.id.with("on"), *val, 0.16);
+                    let sw = Rect::from_center_size(pos2(rect.left() + 30.0, rect.center().y), vec2(46.0, 26.0));
+                    p.rect_filled(sw, 13.0, mix(Color32::from_rgb(62, 62, 70), GOLD, on));
+                    let kx = sw.right() - 13.0 + (sw.left() + 13.0 - (sw.right() - 13.0)) * on;
+                    p.circle_filled(pos2(kx, sw.center().y), 9.5, Color32::WHITE);
+                    if resp.clicked() {
+                        *val = !*val;
+                        return true;
+                    }
+                    false
+                };
+
+                // ── 1. Playback & Audio ──
+                section_hdr(ui, "التشغيل والصوت", false);
+                if flat_toggle(ui, "التشغيل التلقائي", "تشغيل السورة أو الحلقة التالية تلقائياً عند انتهاء الحالية", &mut self.settings.autoplay) {
+                    save_settings(&self.settings);
+                }
+                if flat_toggle(ui, "تنقية الصوت وإزالة الضوضاء", "عزل الوشّ والهمهمة وتوضيح الصوت البشري لحظياً", &mut self.settings.enhance) {
                     self.audio.enhance.store(self.settings.enhance, Ordering::SeqCst);
                     save_settings(&self.settings);
-                    save_liked(&self.liked);
-                    save_liked_episodes(&self.liked_eps);
-                    save_progress(&self.progress);
-                    Some(("تم استيراد المفضلة وتقدم الاستماع بنجاح!".to_string(), true))
                 }
-                Err(e) => Some((e, false)),
-            };
-        }
-        ui.add_space(12.0);
-        // Privacy & Security card inside Settings
-        let (prect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 82.0), Sense::hover());
-        let pp = ui.painter().clone();
-        pp.rect_filled(prect, 18.0, CARD);
-        pp.rect_stroke(prect, 18.0, Stroke::new(1.0_f32, GOLD.gamma_multiply(0.3)));
-        txt(&pp, pos2(prect.right() - 24.0, prect.center().y - 12.0), Align2::RIGHT_CENTER, "الخصوصية والأمان وعن التطبيق", 16.5, TEXT, prect.width() - 220.0);
-        txt(&pp, pos2(prect.right() - 24.0, prect.center().y + 13.0), Align2::RIGHT_CENTER, "شفافية التحديثات، حماية بياناتك، والتواصل مع المطور", 13.0, MUTED, prect.width() - 220.0);
-        let (pbtn, _) = pill_abs(ui, prect.left() + 170.0, prect.center().y, "عرض التفاصيل", true, false);
-        if pbtn.clicked() {
-            self.view = View::Privacy;
-        }
+                if flat_toggle(ui, "الصوت الأحادي (Mono Audio)", "دمج القناتين اليمنى واليسرى معاً — مثالي للاستماع بسماعة واحدة", &mut self.settings.mono) {
+                    self.audio.mono.store(self.settings.mono, Ordering::SeqCst);
+                    save_settings(&self.settings);
+                }
+
+                // Playback speed row
+                {
+                    let (rect, _) = ui.allocate_exact_size(vec2(col_w, 54.0), Sense::hover());
+                    let p = ui.painter().clone();
+                    txt(&p, pos2(rect.right() - 6.0, rect.center().y - 10.0), Align2::RIGHT_CENTER, "سرعة التشغيل", 14.5, TEXT, col_w - 260.0);
+                    txt(&p, pos2(rect.right() - 6.0, rect.center().y + 11.0), Align2::RIGHT_CENTER, "مفيدة لتسريع حلقات البودكاست والدروس", 12.5, MUTED, col_w - 260.0);
+                    let mut lx = rect.left() + 68.0;
+                    for sp in [1.0_f32, 1.25, 1.5] {
+                        let lbl = format!("{}x", sp);
+                        let active = (self.audio.speed - sp).abs() < 0.05;
+                        let (r, _) = pill_abs(ui, lx, rect.center().y, &lbl, active, false);
+                        if r.clicked() {
+                            self.audio.set_speed(sp);
+                        }
+                        lx += 74.0;
+                    }
+                }
+
+                // 6-Band Real-Time Equalizer
+                if flat_toggle(ui, "المُعادل الصوتي (Equalizer)", "ضبط ترددات الصوت لحظياً مع أوضاع جاهزة للتلاوة والبودكاست", &mut self.settings.eq_enabled) {
+                    self.audio.eq_enabled.store(self.settings.eq_enabled, Ordering::SeqCst);
+                    save_settings(&self.settings);
+                }
+                if self.settings.eq_enabled {
+                    ui.add_space(6.0);
+                    let (eq_card, _) = ui.allocate_exact_size(vec2(col_w, 250.0), Sense::hover());
+                    let ep = ui.painter().clone();
+                    ep.rect_filled(eq_card, 16.0, CARD);
+                    ep.rect_stroke(eq_card, 16.0, Stroke::new(1.0_f32, Color32::from_white_alpha(14)));
+
+                    // Preset pills row at top of EQ card
+                    let presets: &[(&str, [f32; 6])] = &[
+                        ("متوازن", [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
+                        ("وضوح التلاوة", [-2.0, 0.0, 1.5, 2.5, 4.0, 1.5]),
+                        ("تلاوة دافئة", [3.0, 2.5, 1.0, 0.0, -1.0, -2.0]),
+                        ("تخفيف الباس", [-5.0, -3.5, -1.0, 0.5, 1.5, 0.5]),
+                    ];
+                    let mut px = eq_card.right() - 16.0;
+                    let py = eq_card.top() + 28.0;
+                    for (name, vals) in presets {
+                        let is_match = (0..6).all(|i| (self.settings.eq_gains[i] - vals[i]).abs() < 0.4);
+                        let (pr, left) = pill_abs(ui, px, py, name, is_match, false);
+                        if pr.clicked() {
+                            self.settings.eq_gains = *vals;
+                            self.audio.set_eq_gains(*vals);
+                            save_settings(&self.settings);
+                        }
+                        px = left - 8.0;
+                    }
+                    let (rst, _) = pill_abs(ui, eq_card.left() + 112.0, py, "إعادة ضبط", false, false);
+                    if rst.clicked() {
+                        self.settings.eq_gains = [0.0; 6];
+                        self.audio.set_eq_gains([0.0; 6]);
+                        save_settings(&self.settings);
+                    }
+
+                    // Interactive 6-band EQ graph (Spotify style)
+                    let graph = Rect::from_min_max(
+                        pos2(eq_card.left() + 60.0, eq_card.top() + 68.0),
+                        pos2(eq_card.right() - 32.0, eq_card.bottom() - 42.0),
+                    );
+                    let mid_y = graph.center().y;
+                    ep.line_segment([pos2(graph.left(), mid_y), pos2(graph.right(), mid_y)], Stroke::new(1.0_f32, Color32::from_white_alpha(26)));
+                    txt(&ep, pos2(eq_card.left() + 50.0, graph.top() + 4.0), Align2::RIGHT_CENTER, "+12dB", 11.0, MUTED, 46.0);
+                    txt(&ep, pos2(eq_card.left() + 50.0, graph.bottom() - 4.0), Align2::RIGHT_CENTER, "-12dB", 11.0, MUTED, 46.0);
+
+                    let labels = ["60Hz", "150Hz", "400Hz", "1kHz", "2.4kHz", "15kHz"];
+                    let mut pts = [Pos2::ZERO; 6];
+                    let mut changed = false;
+                    for i in 0..6 {
+                        let x = graph.left() + graph.width() * (i as f32 / 5.0);
+                        ep.line_segment([pos2(x, graph.top()), pos2(x, graph.bottom())], Stroke::new(1.0_f32, Color32::from_white_alpha(14)));
+                        txt(&ep, pos2(x, eq_card.bottom() - 18.0), Align2::CENTER_CENTER, labels[i], 11.5, MUTED, 56.0);
+
+                        let col_r = Rect::from_min_max(pos2(x - 26.0, graph.top() - 8.0), pos2(x + 26.0, graph.bottom() + 8.0));
+                        let drag = ui.interact(col_r, ui.id().with(("eq_b", i)), Sense::click_and_drag()).on_hover_cursor(CursorIcon::ResizeVertical);
+                        if drag.dragged() || drag.clicked() {
+                            if let Some(pos) = drag.interact_pointer_pos() {
+                                let frac = ((pos.y - graph.top()) / graph.height()).clamp(0.0, 1.0);
+                                let db = (1.0 - frac * 2.0) * 12.0;
+                                self.settings.eq_gains[i] = (db * 2.0).round() / 2.0;
+                                self.audio.set_eq_gains(self.settings.eq_gains);
+                                changed = true;
+                            }
+                        }
+                        let norm = (self.settings.eq_gains[i] / 12.0).clamp(-1.0, 1.0);
+                        let y = mid_y - norm * (graph.height() * 0.5);
+                        pts[i] = pos2(x, y);
+                    }
+                    if changed {
+                        save_settings(&self.settings);
+                    }
+
+                    // Gradient fill under EQ curve
+                    let mut mesh = Mesh::default();
+                    for i in 0..5 {
+                        let (a, b) = (pts[i], pts[i + 1]);
+                        let base = mesh.vertices.len() as u32;
+                        mesh.colored_vertex(a, GOLD.gamma_multiply(0.32));
+                        mesh.colored_vertex(b, GOLD.gamma_multiply(0.32));
+                        mesh.colored_vertex(pos2(b.x, graph.bottom()), GOLD.gamma_multiply(0.02));
+                        mesh.colored_vertex(pos2(a.x, graph.bottom()), GOLD.gamma_multiply(0.02));
+                        mesh.add_triangle(base, base + 1, base + 2);
+                        mesh.add_triangle(base, base + 2, base + 3);
+                    }
+                    ep.add(Shape::mesh(mesh));
+                    ep.add(Shape::line(pts.to_vec(), Stroke::new(2.5_f32, GOLD_HI)));
+                    for pt in pts {
+                        ep.circle_filled(pt, 5.5, Color32::WHITE);
+                        ep.circle_stroke(pt, 5.5, Stroke::new(1.5_f32, GOLD));
+                    }
+                    ui.add_space(6.0);
+                }
+
+                // ── 2. Display & Mushaf ──
+                section_hdr(ui, "العرض والمصحف", true);
+                if flat_toggle(ui, "إظهار شريط «يُشغَّل الآن» الجانبي", "عرض غلاف السورة وكارت الآيات المباشر بجانب المحتوى", &mut self.settings.show_now_panel) {
+                    save_settings(&self.settings);
+                }
+
+                // Mushaf font size row
+                {
+                    let (rect, _) = ui.allocate_exact_size(vec2(col_w, 54.0), Sense::hover());
+                    let p = ui.painter().clone();
+                    txt(&p, pos2(rect.right() - 6.0, rect.center().y - 10.0), Align2::RIGHT_CENTER, "حجم خط المصحف", 14.5, TEXT, col_w - 280.0);
+                    txt(&p, pos2(rect.right() - 6.0, rect.center().y + 11.0), Align2::RIGHT_CENTER, "التحكم في حجم الخط العثماني في شاشة الآيات", 12.5, MUTED, col_w - 280.0);
+                    let mut lx = rect.left() + 74.0;
+                    for (lbl, sz) in [("عادي", 26.0_f32), ("متوسط", 32.0), ("كبير", 38.0)] {
+                        let active = (self.settings.mushaf_size - sz).abs() < 1.0;
+                        let (r, _) = pill_abs(ui, lx, rect.center().y, lbl, active, false);
+                        if r.clicked() {
+                            self.settings.mushaf_size = sz;
+                            save_settings(&self.settings);
+                        }
+                        lx += 82.0;
+                    }
+                }
+
+                // Zoom Level dot stepper (just like Spotify)
+                {
+                    let (rect, _) = ui.allocate_exact_size(vec2(col_w, 92.0), Sense::hover());
+                    let p = ui.painter().clone();
+                    txt(&p, pos2(rect.right() - 6.0, rect.top() + 14.0), Align2::RIGHT_CENTER, "مستوى تكبير الواجهة (Zoom)", 14.5, TEXT, col_w - 130.0);
+                    txt(&p, pos2(rect.right() - 6.0, rect.top() + 34.0), Align2::RIGHT_CENTER, "يمكنك أيضاً التكبير والتصغير بالاختصار Ctrl + و Ctrl -", 12.0, MUTED, col_w - 130.0);
+                    let (zrst, _) = pill_abs(ui, rect.left() + 108.0, rect.top() + 24.0, "إعادة ضبط", false, false);
+                    if zrst.clicked() {
+                        self.settings.zoom = 1.0;
+                        save_settings(&self.settings);
+                    }
+                    let stops: &[(f32, &str)] = &[(0.85, "85%"), (0.95, "95%"), (1.0, "100%"), (1.10, "110%"), (1.20, "120%")];
+                    let sy = rect.bottom() - 28.0;
+                    let x0 = rect.left() + 44.0;
+                    let x1 = rect.right() - 44.0;
+                    p.line_segment([pos2(x0, sy), pos2(x1, sy)], Stroke::new(1.5_f32, Color32::from_white_alpha(28)));
+                    for (i, (zf, lbl)) in stops.iter().enumerate() {
+                        let x = x0 + (x1 - x0) * (i as f32 / (stops.len() - 1) as f32);
+                        let active = (self.settings.zoom - *zf).abs() < 0.03;
+                        let dot_r = Rect::from_center_size(pos2(x, sy), Vec2::splat(26.0));
+                        let dr = click(ui, dot_r, ("zm", i));
+                        let dt = hov(ui, &dr);
+                        if active {
+                            p.circle_filled(pos2(x, sy), 7.0, GOLD);
+                            p.circle_filled(pos2(x, sy), 3.0, Color32::WHITE);
+                        } else {
+                            p.circle_filled(pos2(x, sy), 5.0 + dt, SURFACE);
+                            p.circle_stroke(pos2(x, sy), 5.0 + dt, Stroke::new(1.5_f32, mix(MUTED, TEXT, dt)));
+                        }
+                        txt(&p, pos2(x, sy + 18.0), Align2::CENTER_CENTER, lbl, 11.5, if active { TEXT } else { MUTED }, 48.0);
+                        if dr.clicked() {
+                            self.settings.zoom = *zf;
+                            save_settings(&self.settings);
+                        }
+                    }
+                }
+
+                // ── 3. Sleep Timer ──
+                section_hdr(ui, "مؤقت النوم", true);
+                {
+                    let (trect, _) = ui.allocate_exact_size(vec2(col_w, 56.0), Sense::hover());
+                    let tp = ui.painter().clone();
+                    let t_sub = if let Some(u) = self.sleep_until {
+                        let rem = u.saturating_duration_since(std::time::Instant::now()).as_secs();
+                        format!("الإيقاف التلقائي بعد {:02}:{:02}", rem / 60, rem % 60)
+                    } else {
+                        "إيقاف التلاوة تلقائياً بعد وقت محدد".to_string()
+                    };
+                    txt(&tp, pos2(trect.right() - 6.0, trect.center().y - 10.0), Align2::RIGHT_CENTER, "إيقاف مؤقت التلاوة", 14.5, TEXT, col_w - 330.0);
+                    txt(&tp, pos2(trect.right() - 6.0, trect.center().y + 11.0), Align2::RIGHT_CENTER, &t_sub, 12.5, if self.sleep_until.is_some() { GOLD_HI } else { MUTED }, col_w - 330.0);
+                    let mut lx = trect.left() + 74.0;
+                    for (lbl, mins) in [("إيقاف", 0u64), ("15 د", 15), ("30 د", 30), ("60 د", 60)] {
+                        let (r, _) = pill_abs(ui, lx, trect.center().y, lbl, mins > 0 && self.sleep_until.is_some(), false);
+                        if r.clicked() {
+                            self.sleep_until = if mins == 0 { None } else { Some(std::time::Instant::now() + std::time::Duration::from_secs(mins * 60)) };
+                        }
+                        lx += 76.0;
+                    }
+                }
+
+                // ── 4. Social / Discord ──
+                section_hdr(ui, "التكامل", true);
+                if flat_toggle(ui, "إظهار التلاوة على Discord", "يعرض اسم السورة والقارئ الحالي في بروفايلك على Discord", &mut self.settings.discord_rpc) {
+                    save_settings(&self.settings);
+                    self.sync_discord();
+                }
+
+                // ── 5. Storage & Backup ──
+                section_hdr(ui, "التخزين والنسخ الاحتياطي", true);
+                {
+                    let dl_sz = format_size_mb(offline_audio_bytes());
+                    let (r1, _) = ui.allocate_exact_size(vec2(col_w, 54.0), Sense::hover());
+                    let p1 = ui.painter().clone();
+                    txt(&p1, pos2(r1.right() - 6.0, r1.center().y - 10.0), Align2::RIGHT_CENTER, &format!("التحميلات الأوفلاين: {}", dl_sz), 14.5, TEXT, col_w - 190.0);
+                    txt(&p1, pos2(r1.right() - 6.0, r1.center().y + 11.0), Align2::RIGHT_CENTER, "السور وحلقات البودكاست المحفوظة للاستماع بدون إنترنت", 12.5, MUTED, col_w - 190.0);
+                    let (dbtn, _) = pill_abs(ui, r1.left() + 146.0, r1.center().y, "حذف التحميلات", false, false);
+                    if dbtn.clicked() {
+                        clear_offline_audio();
+                    }
+
+                    let c_sz = format_size_mb(temp_cache_bytes());
+                    let (r2, _) = ui.allocate_exact_size(vec2(col_w, 54.0), Sense::hover());
+                    let p2 = ui.painter().clone();
+                    txt(&p2, pos2(r2.right() - 6.0, r2.center().y - 10.0), Align2::RIGHT_CENTER, &format!("الذاكرة المؤقتة (Cache): {}", c_sz), 14.5, TEXT, col_w - 190.0);
+                    txt(&p2, pos2(r2.right() - 6.0, r2.center().y + 11.0), Align2::RIGHT_CENTER, &format!("{} محفوظة لتسريع فتح الصفحات", ar_count(self.images.cached_count(), "صورة واحدة", "صورتان", "صور", "صورة")), 12.5, MUTED, col_w - 190.0);
+                    let (cbtn, _) = pill_abs(ui, r2.left() + 146.0, r2.center().y, "مسح الكاش", false, false);
+                    if cbtn.clicked() {
+                        self.images.clear_cache();
+                    }
+
+                    let root_str = cache_root().to_string_lossy().to_string();
+                    let (r3, _) = ui.allocate_exact_size(vec2(col_w, 54.0), Sense::hover());
+                    let p3 = ui.painter().clone();
+                    txt(&p3, pos2(r3.right() - 6.0, r3.center().y - 10.0), Align2::RIGHT_CENTER, "مجلد التخزين المحلي", 14.5, TEXT, col_w - 170.0);
+                    txt(&p3, pos2(r3.right() - 6.0, r3.center().y + 11.0), Align2::RIGHT_CENTER, &root_str, 12.0, MUTED, col_w - 170.0);
+                    let (obtn, _) = pill_abs(ui, r3.left() + 122.0, r3.center().y, "فتح المجلد", false, false);
+                    if obtn.clicked() {
+                        let _ = std::process::Command::new("explorer").arg(cache_root()).spawn();
+                    }
+
+                    // JSON Backup row
+                    let (brect, _) = ui.allocate_exact_size(vec2(col_w, 58.0), Sense::hover());
+                    let bp = ui.painter().clone();
+                    txt(&bp, pos2(brect.right() - 6.0, brect.center().y - 10.0), Align2::RIGHT_CENTER, "النسخ الاحتياطي والمزامنة (JSON)", 14.5, TEXT, col_w - 290.0);
+                    let bsub = match &self.backup_msg {
+                        Some((m, _)) => m.as_str(),
+                        None => "تصدير أو استيراد المفضلة وتقدم الاستماع في ملف AD-Quran-Backup.json",
+                    };
+                    let bcol = match &self.backup_msg {
+                        Some((_, true)) => GOLD_HI,
+                        Some((_, false)) => ROSE,
+                        None => MUTED,
+                    };
+                    txt(&bp, pos2(brect.right() - 6.0, brect.center().y + 11.0), Align2::RIGHT_CENTER, bsub, 12.0, bcol, col_w - 290.0);
+                    let (ebtn, _) = pill_abs(ui, brect.left() + 130.0, brect.center().y, "تصدير نسخة", true, false);
+                    if ebtn.clicked() {
+                        self.save_current_progress(true);
+                        let bundle = BackupBundle {
+                            settings: self.settings.clone(),
+                            liked: self.liked.clone(),
+                            liked_eps: self.liked_eps.clone(),
+                            progress: self.progress.clone(),
+                        };
+                        self.backup_msg = match export_backup(&bundle) {
+                            Ok(_) => Some(("تم حفظ النسخة الاحتياطية على سطح المكتب (AD-Quran-Backup.json)".to_string(), true)),
+                            Err(e) => Some((format!("فشل التصدير: {}", e), false)),
+                        };
+                    }
+                    let (ibtn, _) = pill_abs(ui, brect.left() + 268.0, brect.center().y, "استيراد نسخة", false, false);
+                    if ibtn.clicked() {
+                        self.backup_msg = match import_backup() {
+                            Ok((b, _)) => {
+                                self.settings = b.settings;
+                                self.liked = b.liked;
+                                self.liked_eps = b.liked_eps;
+                                self.progress = b.progress;
+                                self.audio.enhance.store(self.settings.enhance, Ordering::SeqCst);
+                                self.audio.mono.store(self.settings.mono, Ordering::SeqCst);
+                                self.audio.eq_enabled.store(self.settings.eq_enabled, Ordering::SeqCst);
+                                self.audio.set_eq_gains(self.settings.eq_gains);
+                                save_settings(&self.settings);
+                                save_liked(&self.liked);
+                                save_liked_episodes(&self.liked_eps);
+                                save_progress(&self.progress);
+                                Some(("تم استيراد المفضلة وتقدم الاستماع بنجاح!".to_string(), true))
+                            }
+                            Err(e) => Some((e, false)),
+                        };
+                    }
+                }
+
+                // ── 6. Privacy & About (in-app) ──
+                section_hdr(ui, "الخصوصية والأمان وعن التطبيق", true);
+                {
+                    let (prect, _) = ui.allocate_exact_size(vec2(col_w, 58.0), Sense::hover());
+                    let pp = ui.painter().clone();
+                    txt(&pp, pos2(prect.right() - 6.0, prect.center().y - 10.0), Align2::RIGHT_CENTER, &format!("AD Quran v{} — شفافية كاملة ومفتوح المصدر", env!("CARGO_PKG_VERSION")), 14.5, TEXT, col_w - 170.0);
+                    txt(&pp, pos2(prect.right() - 6.0, prect.center().y + 11.0), Align2::RIGHT_CENTER, "تفاصيل الخصوصية، أمان التحديثات، والتواصل مع المطور داخل التطبيق", 12.5, MUTED, col_w - 170.0);
+                    let (pbtn, _) = pill_abs(ui, prect.left() + 142.0, prect.center().y, "عرض التفاصيل", false, false);
+                    if pbtn.clicked() {
+                        self.view = View::Privacy;
+                    }
+                }
+
+                ui.add_space(24.0);
+            });
+        });
     }
 
     fn ui_privacy(&mut self, ui: &mut egui::Ui) {

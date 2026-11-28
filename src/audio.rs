@@ -321,36 +321,74 @@ impl ChannelDsp {
     }
 }
 
-/// Real-time per-channel speech denoiser & enhancer with instant click-free toggle.
+pub const EQ_FREQS: [f32; 6] = [60.0, 150.0, 400.0, 1000.0, 2400.0, 15000.0];
+
+/// Real-time per-channel speech denoiser + 6-band EQ + Mono downmix with instant click-free toggle.
 struct EnhanceSource<S: Source<Item = f32>> {
     inner: S,
     enabled: Arc<AtomicBool>,
+    mono: Arc<AtomicBool>,
+    eq_enabled: Arc<AtomicBool>,
+    eq_gains: Arc<Mutex<[f32; 6]>>,
+    eq_dirty: Arc<AtomicBool>,
     channels: usize,
+    sr: f32,
     step: f32,
     ch_idx: usize,
     dsp: Vec<ChannelDsp>,
+    eq_bands: Vec<[Biquad; 6]>,
     mix: f32,
+    pending_r: Option<f32>,
 }
 
 impl<S: Source<Item = f32>> EnhanceSource<S> {
-    fn new(inner: S, enabled: Arc<AtomicBool>) -> Self {
+    fn new(
+        inner: S,
+        enabled: Arc<AtomicBool>,
+        mono: Arc<AtomicBool>,
+        eq_enabled: Arc<AtomicBool>,
+        eq_gains: Arc<Mutex<[f32; 6]>>,
+        eq_dirty: Arc<AtomicBool>,
+    ) -> Self {
         let channels = (inner.channels() as usize).max(1);
         let sr = (inner.sample_rate() as f32).max(8000.0);
         let mix = if enabled.load(Ordering::Acquire) { 1.0 } else { 0.0 };
         let dsp = (0..channels).map(|_| ChannelDsp::new(sr)).collect();
+        let gains = eq_gains.lock().map(|g| *g).unwrap_or([0.0; 6]);
+        let eq_bands = (0..channels).map(|_| Self::make_eq(sr, &gains)).collect();
         let step = 1.0 / (0.002 * sr).max(16.0);
-        Self { inner, enabled, channels, step, ch_idx: 0, dsp, mix }
+        Self {
+            inner,
+            enabled,
+            mono,
+            eq_enabled,
+            eq_gains,
+            eq_dirty,
+            channels,
+            sr,
+            step,
+            ch_idx: 0,
+            dsp,
+            eq_bands,
+            mix,
+            pending_r: None,
+        }
     }
-}
 
-impl<S: Source<Item = f32>> Iterator for EnhanceSource<S> {
-    type Item = f32;
-    fn next(&mut self) -> Option<f32> {
-        let x = self.inner.next()?;
-        let ch = self.ch_idx;
-        self.ch_idx = (self.ch_idx + 1) % self.channels;
+    fn make_eq(sr: f32, gains: &[f32; 6]) -> [Biquad; 6] {
+        [
+            Biquad::peaking(sr, EQ_FREQS[0], 0.9, gains[0]),
+            Biquad::peaking(sr, EQ_FREQS[1], 1.0, gains[1]),
+            Biquad::peaking(sr, EQ_FREQS[2], 1.0, gains[2]),
+            Biquad::peaking(sr, EQ_FREQS[3], 1.0, gains[3]),
+            Biquad::peaking(sr, EQ_FREQS[4], 1.0, gains[4]),
+            Biquad::peaking(sr, EQ_FREQS[5], 0.8, gains[5]),
+        ]
+    }
 
-        // Keep DSP filters warm on every sample so toggling ON/OFF is 100% instant & click-free
+    #[inline]
+    fn process_sample(&mut self, x: f32, ch: usize) -> f32 {
+        // Keep denoiser filters warm for instant click-free toggle
         let wet = self.dsp[ch].process(x);
         let want = if self.enabled.load(Ordering::Acquire) { 1.0 } else { 0.0 };
         if self.mix < want {
@@ -358,13 +396,59 @@ impl<S: Source<Item = f32>> Iterator for EnhanceSource<S> {
         } else if self.mix > want {
             self.mix = (self.mix - self.step).max(want);
         }
-        if self.mix <= 0.0001 {
-            Some(x)
+        let mut y = if self.mix <= 0.0001 {
+            x
         } else if self.mix >= 0.9999 {
-            Some(wet)
+            wet
         } else {
-            Some(x + (wet - x) * self.mix)
+            x + (wet - x) * self.mix
+        };
+
+        // 6-Band Real-Time Equalizer
+        if self.eq_enabled.load(Ordering::Acquire) {
+            if self.eq_dirty.swap(false, Ordering::AcqRel) {
+                if let Ok(gains) = self.eq_gains.lock() {
+                    let sr = self.sr;
+                    for bands in &mut self.eq_bands {
+                        for i in 0..6 {
+                            let fresh = Biquad::peaking(sr, EQ_FREQS[i], if i == 5 { 0.8 } else { 1.0 }, gains[i]);
+                            bands[i].b0 = fresh.b0;
+                            bands[i].b1 = fresh.b1;
+                            bands[i].b2 = fresh.b2;
+                            bands[i].a1 = fresh.a1;
+                            bands[i].a2 = fresh.a2;
+                        }
+                    }
+                }
+            }
+            for b in &mut self.eq_bands[ch] {
+                y = b.process(y);
+            }
+            y = y.clamp(-1.0, 1.0);
         }
+        y
+    }
+}
+
+impl<S: Source<Item = f32>> Iterator for EnhanceSource<S> {
+    type Item = f32;
+    fn next(&mut self) -> Option<f32> {
+        if let Some(r) = self.pending_r.take() {
+            return Some(r);
+        }
+        if self.channels == 2 && self.ch_idx == 0 && self.mono.load(Ordering::Acquire) {
+            let l_raw = self.inner.next()?;
+            let r_raw = self.inner.next().unwrap_or(l_raw);
+            let l = self.process_sample(l_raw, 0);
+            let r = self.process_sample(r_raw, 1);
+            let m = 0.5 * (l + r);
+            self.pending_r = Some(m);
+            return Some(m);
+        }
+        let x = self.inner.next()?;
+        let ch = self.ch_idx;
+        self.ch_idx = (self.ch_idx + 1) % self.channels;
+        Some(self.process_sample(x, ch))
     }
 }
 
@@ -377,6 +461,12 @@ impl<S: Source<Item = f32>> Source for EnhanceSource<S> {
         for d in &mut self.dsp {
             d.reset();
         }
+        for bands in &mut self.eq_bands {
+            for b in bands {
+                b.reset();
+            }
+        }
+        self.pending_r = None;
         self.ch_idx = 0;
         self.inner.try_seek(pos)
     }
@@ -389,6 +479,10 @@ pub struct AudioEngine {
     active_stream: Arc<Mutex<Option<Arc<StreamShared>>>>,
     play_gen: Arc<AtomicU64>,
     pub enhance: Arc<AtomicBool>,
+    pub mono: Arc<AtomicBool>,
+    pub eq_enabled: Arc<AtomicBool>,
+    pub eq_gains: Arc<Mutex<[f32; 6]>>,
+    pub eq_dirty: Arc<AtomicBool>,
     pub loading: Arc<AtomicBool>,
     /// Track length in milliseconds (0 = unknown). Filled once headers are decoded.
     pub total_ms: Arc<AtomicU64>,
@@ -400,7 +494,7 @@ pub struct AudioEngine {
 }
 
 impl AudioEngine {
-    pub fn new(enhance_on: bool) -> Self {
+    pub fn new(enhance_on: bool, mono_on: bool, eq_on: bool, gains: [f32; 6]) -> Self {
         let (stream, handle) = match OutputStream::try_default() {
             Ok((s, h)) => (Some(s), Some(h)),
             Err(_) => (None, None),
@@ -412,6 +506,10 @@ impl AudioEngine {
             active_stream: Arc::new(Mutex::new(None)),
             play_gen: Arc::new(AtomicU64::new(0)),
             enhance: Arc::new(AtomicBool::new(enhance_on)),
+            mono: Arc::new(AtomicBool::new(mono_on)),
+            eq_enabled: Arc::new(AtomicBool::new(eq_on)),
+            eq_gains: Arc::new(Mutex::new(gains)),
+            eq_dirty: Arc::new(AtomicBool::new(false)),
             loading: Arc::new(AtomicBool::new(false)),
             total_ms: Arc::new(AtomicU64::new(0)),
             volume: 0.9,
@@ -420,6 +518,13 @@ impl AudioEngine {
             started_at: None,
             paused_elapsed: Duration::ZERO,
         }
+    }
+
+    pub fn set_eq_gains(&self, gains: [f32; 6]) {
+        if let Ok(mut g) = self.eq_gains.lock() {
+            *g = gains;
+        }
+        self.eq_dirty.store(true, Ordering::Release);
     }
 
     pub fn play_url(&mut self, url: String) {
@@ -434,6 +539,10 @@ impl AudioEngine {
         let sink_arc = self.sink.clone();
         let active_stream = self.active_stream.clone();
         let enhance = self.enhance.clone();
+        let mono = self.mono.clone();
+        let eq_enabled = self.eq_enabled.clone();
+        let eq_gains = self.eq_gains.clone();
+        let eq_dirty = self.eq_dirty.clone();
         let loading = self.loading.clone();
         let total_ms = self.total_ms.clone();
         total_ms.store(0, Ordering::SeqCst);
@@ -458,7 +567,14 @@ impl AudioEngine {
                         if let Ok(s) = Sink::try_new(&handle) {
                             s.set_volume(vol);
                             s.set_speed(spd);
-                            let src = EnhanceSource::new(dec.convert_samples::<f32>(), enhance);
+                            let src = EnhanceSource::new(
+                                dec.convert_samples::<f32>(),
+                                enhance,
+                                mono,
+                                eq_enabled,
+                                eq_gains,
+                                eq_dirty,
+                            );
                             s.append(src);
                             if start_secs > 1.0 {
                                 let _ = s.try_seek(Duration::from_secs_f32(start_secs));
@@ -570,7 +686,14 @@ impl AudioEngine {
                 if let Ok(s) = Sink::try_new(&handle) {
                     s.set_volume(vol);
                     s.set_speed(spd);
-                    let src = EnhanceSource::new(dec.convert_samples::<f32>(), enhance);
+                    let src = EnhanceSource::new(
+                        dec.convert_samples::<f32>(),
+                        enhance,
+                        mono,
+                        eq_enabled,
+                        eq_gains,
+                        eq_dirty,
+                    );
                     s.append(src);
                     if start_secs > 1.0 {
                         let _ = s.try_seek(Duration::from_secs_f32(start_secs));
