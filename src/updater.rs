@@ -8,6 +8,7 @@ const API_URL: &str = "https://api.github.com/repos/AboElsid/AD-Quran/releases/l
 pub struct UpdateInfo {
     pub version: String,
     pub download_url: String,
+    pub notes: Vec<String>,
 }
 
 pub struct Updater {
@@ -18,6 +19,42 @@ pub struct Updater {
 fn parse_ver(v: &str) -> (u32, u32, u32) {
     let mut parts = v.trim_start_matches('v').split('.').map(|s| s.parse::<u32>().unwrap_or(0));
     (parts.next().unwrap_or(0), parts.next().unwrap_or(0), parts.next().unwrap_or(0))
+}
+
+/// Extracts concise, user-facing Arabic/English bullet points from a GitHub Release markdown body.
+pub fn parse_release_notes(body: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut in_code = false;
+    for raw in body.lines() {
+        let line = raw.trim();
+        if line.starts_with("```") {
+            in_code = !in_code;
+            continue;
+        }
+        if in_code || line.is_empty() {
+            continue;
+        }
+        // Stop before technical footer sections (SHA-256 / Discord links)
+        if line.starts_with("###") && (line.contains("SHA-256") || line.contains("التحقق") || line.contains("الدعم")) {
+            break;
+        }
+        if line.starts_with('#') {
+            continue;
+        }
+        let cleaned = line
+            .trim_start_matches(['-', '*', '•', ' '])
+            .replace("**", "")
+            .replace('`', "")
+            .trim()
+            .to_string();
+        if !cleaned.is_empty() && !cleaned.starts_with("http") {
+            out.push(cleaned);
+            if out.len() >= 6 {
+                break;
+            }
+        }
+    }
+    out
 }
 
 impl Updater {
@@ -46,10 +83,16 @@ impl Updater {
                     })
                 });
             if let Some(download_url) = dl {
+                let notes = val
+                    .get("body")
+                    .and_then(|b| b.as_str())
+                    .map(parse_release_notes)
+                    .unwrap_or_default();
                 if let Ok(mut g) = av_c.lock() {
                     *g = Some(UpdateInfo {
                         version: tag.to_string(),
                         download_url,
+                        notes,
                     });
                 }
             }

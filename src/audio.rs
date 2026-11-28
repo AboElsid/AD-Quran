@@ -1,9 +1,12 @@
-use std::io::Cursor;
+use std::io::{self, Cursor, Read, Seek, SeekFrom};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use rodio::{Decoder, OutputStream, OutputStreamHandle, Sink, Source};
+
+/// Minimum bytes to buffer before starting playback (~64 KB ≈ 2–4 seconds of MP3).
+const PREBUFFER_BYTES: usize = 64 * 1024;
 
 pub fn audio_cache_path(url: &str) -> PathBuf {
     let dir = crate::data::cache_root().join("audio_cache");
@@ -22,7 +25,6 @@ pub fn download_offline(url: String) {
     std::thread::spawn(move || {
         if let Ok(resp) = ureq::get(&url).set("User-Agent", "AD-Quran/2.0").call() {
             let mut buf = Vec::new();
-            use std::io::Read;
             if resp.into_reader().read_to_end(&mut buf).is_ok() && !buf.is_empty() {
                 let _ = std::fs::write(&path, &buf);
             }
@@ -34,18 +36,295 @@ pub fn remove_offline(url: &str) {
     let _ = std::fs::remove_file(audio_cache_path(url));
 }
 
-/// Real-time audio enhancer for old recordings (High-pass + Low-pass + Presence + Soft Limiter).
+/// Shared growable buffer for progressive HTTP MP3 streaming.
+struct StreamState {
+    data: Vec<u8>,
+    total_len: Option<u64>,
+    finished: bool,
+    cancelled: bool,
+}
+
+struct StreamShared {
+    state: Mutex<StreamState>,
+    cvar: Condvar,
+}
+
+impl StreamShared {
+    fn new(total_len: Option<u64>) -> Arc<Self> {
+        let cap = total_len.map(|n| (n as usize).min(2 * 1024 * 1024)).unwrap_or(128 * 1024);
+        Arc::new(Self {
+            state: Mutex::new(StreamState {
+                data: Vec::with_capacity(cap),
+                total_len,
+                finished: false,
+                cancelled: false,
+            }),
+            cvar: Condvar::new(),
+        })
+    }
+
+    fn cancel(&self) {
+        if let Ok(mut st) = self.state.lock() {
+            st.cancelled = true;
+            self.cvar.notify_all();
+        }
+    }
+
+    /// Waits until at least `min_bytes` are buffered, or the stream ends/cancels.
+    fn wait_prebuffer(&self, min_bytes: usize) -> Option<(Vec<u8>, Option<u64>)> {
+        let mut st = self.state.lock().ok()?;
+        while st.data.len() < min_bytes && !st.finished && !st.cancelled {
+            st = self.cvar.wait(st).ok()?;
+        }
+        if st.cancelled || st.data.is_empty() {
+            return None;
+        }
+        let sample_len = st.data.len().min(min_bytes);
+        Some((st.data[..sample_len].to_vec(), st.total_len))
+    }
+}
+
+/// `Read + Seek` cursor over a progressively downloaded `StreamShared` buffer.
+struct StreamReader {
+    shared: Arc<StreamShared>,
+    pos: usize,
+}
+
+impl StreamReader {
+    fn new(shared: Arc<StreamShared>) -> Self {
+        Self { shared, pos: 0 }
+    }
+}
+
+impl Read for StreamReader {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        if out.is_empty() {
+            return Ok(0);
+        }
+        let mut st = self.shared.state.lock().map_err(|_| io::Error::other("lock poisoned"))?;
+        while self.pos >= st.data.len() && !st.finished && !st.cancelled {
+            st = self.shared.cvar.wait(st).map_err(|_| io::Error::other("lock poisoned"))?;
+        }
+        if st.cancelled || self.pos >= st.data.len() {
+            return Ok(0);
+        }
+        let avail = &st.data[self.pos..];
+        let n = avail.len().min(out.len());
+        out[..n].copy_from_slice(&avail[..n]);
+        self.pos += n;
+        Ok(n)
+    }
+}
+
+impl Seek for StreamReader {
+    fn seek(&mut self, from: SeekFrom) -> io::Result<u64> {
+        let st = self.shared.state.lock().map_err(|_| io::Error::other("lock poisoned"))?;
+        let base: i64 = match from {
+            SeekFrom::Start(n) => {
+                self.pos = n as usize;
+                return Ok(self.pos as u64);
+            }
+            SeekFrom::Current(d) => self.pos as i64 + d,
+            SeekFrom::End(d) => {
+                let len = st.total_len.unwrap_or(st.data.len() as u64) as i64;
+                len + d
+            }
+        };
+        if base < 0 {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "negative seek"));
+        }
+        self.pos = base as usize;
+        Ok(self.pos as u64)
+    }
+}
+
+/// 2nd-order Biquad IIR filter (Direct Form II Transposed).
+#[derive(Clone, Copy)]
+struct Biquad {
+    b0: f32,
+    b1: f32,
+    b2: f32,
+    a1: f32,
+    a2: f32,
+    z1: f32,
+    z2: f32,
+}
+
+impl Biquad {
+    fn highpass(sr: f32, fc: f32, q: f32) -> Self {
+        let w0 = 2.0 * std::f32::consts::PI * (fc / sr).clamp(0.0005, 0.45);
+        let cos_w = w0.cos();
+        let alpha = w0.sin() / (2.0 * q);
+        let a0 = 1.0 + alpha;
+        Self {
+            b0: ((1.0 + cos_w) * 0.5) / a0,
+            b1: -(1.0 + cos_w) / a0,
+            b2: ((1.0 + cos_w) * 0.5) / a0,
+            a1: (-2.0 * cos_w) / a0,
+            a2: (1.0 - alpha) / a0,
+            z1: 0.0,
+            z2: 0.0,
+        }
+    }
+
+    fn lowpass(sr: f32, fc: f32, q: f32) -> Self {
+        let w0 = 2.0 * std::f32::consts::PI * (fc / sr).clamp(0.0005, 0.45);
+        let cos_w = w0.cos();
+        let alpha = w0.sin() / (2.0 * q);
+        let a0 = 1.0 + alpha;
+        Self {
+            b0: ((1.0 - cos_w) * 0.5) / a0,
+            b1: (1.0 - cos_w) / a0,
+            b2: ((1.0 - cos_w) * 0.5) / a0,
+            a1: (-2.0 * cos_w) / a0,
+            a2: (1.0 - alpha) / a0,
+            z1: 0.0,
+            z2: 0.0,
+        }
+    }
+
+    fn peaking(sr: f32, fc: f32, q: f32, gain_db: f32) -> Self {
+        let a = 10.0_f32.powf(gain_db / 40.0);
+        let w0 = 2.0 * std::f32::consts::PI * (fc / sr).clamp(0.0005, 0.45);
+        let cos_w = w0.cos();
+        let alpha = w0.sin() / (2.0 * q);
+        let a0 = 1.0 + alpha / a;
+        Self {
+            b0: (1.0 + alpha * a) / a0,
+            b1: (-2.0 * cos_w) / a0,
+            b2: (1.0 - alpha * a) / a0,
+            a1: (-2.0 * cos_w) / a0,
+            a2: (1.0 - alpha / a) / a0,
+            z1: 0.0,
+            z2: 0.0,
+        }
+    }
+
+    #[inline]
+    fn process(&mut self, x: f32) -> f32 {
+        let y = self.b0 * x + self.z1;
+        self.z1 = self.b1 * x - self.a1 * y + self.z2;
+        self.z2 = self.b2 * x - self.a2 * y;
+        y
+    }
+
+    fn reset(&mut self) {
+        self.z1 = 0.0;
+        self.z2 = 0.0;
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ChannelDsp {
+    hp1: Biquad,
+    hp2: Biquad,
+    presence: Biquad,
+    lp: Biquad,
+    atk_fast: f32,
+    rel_fast: f32,
+    gate_atk: f32,
+    gate_rel: f32,
+    comp_c: f32,
+    env_fast: f32,
+    noise_floor: f32,
+    gate_gain: f32,
+    comp_env: f32,
+}
+
+impl ChannelDsp {
+    fn new(sr: f32) -> Self {
+        Self {
+            // 4th-order High-Pass @ 105 Hz: strongly cuts 50/60 Hz AC hum & mic rumble
+            hp1: Biquad::highpass(sr, 105.0, 0.707),
+            hp2: Biquad::highpass(sr, 105.0, 0.707),
+            // Voice clarity boost @ 2.8 kHz (+3.5 dB)
+            presence: Biquad::peaking(sr, 2800.0, 1.1, 3.5),
+            // 2nd-order Low-Pass @ 5.8 kHz: cuts cassette hiss & static
+            lp: Biquad::lowpass(sr, 5800.0, 0.707),
+            atk_fast: (-1.0 / (0.004 * sr)).exp(),
+            rel_fast: (-1.0 / (0.045 * sr)).exp(),
+            gate_atk: (-1.0 / (0.003 * sr)).exp(),
+            gate_rel: (-1.0 / (0.085 * sr)).exp(),
+            comp_c: (-1.0 / (0.06 * sr)).exp(),
+            env_fast: 0.0,
+            noise_floor: 0.008,
+            gate_gain: 1.0,
+            comp_env: 0.05,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.hp1.reset();
+        self.hp2.reset();
+        self.presence.reset();
+        self.lp.reset();
+        self.env_fast = 0.0;
+        self.noise_floor = 0.008;
+        self.gate_gain = 1.0;
+        self.comp_env = 0.05;
+    }
+
+    #[inline]
+    fn process(&mut self, x: f32) -> f32 {
+        // 1) Band-limit & vocal clarity EQ
+        let y = self.hp1.process(x);
+        let y = self.hp2.process(y);
+        let y = self.lp.process(y);
+
+        // 2) Adaptive noise floor estimation + smooth downward expander (noise gate)
+        let abs_y = y.abs();
+        let coef = if abs_y > self.env_fast { self.atk_fast } else { self.rel_fast };
+        self.env_fast = coef * self.env_fast + (1.0 - coef) * abs_y;
+
+        // Track minimum background level (noise floor) slowly upward, faster downward
+        if self.env_fast < self.noise_floor {
+            self.noise_floor = 0.996 * self.noise_floor + 0.004 * self.env_fast;
+        } else {
+            self.noise_floor = (0.99992 * self.noise_floor + 0.00008 * self.env_fast).min(0.06);
+        }
+        let thresh = (self.noise_floor * 2.4).clamp(0.006, 0.09);
+        let target_gate = if self.env_fast >= thresh {
+            1.0
+        } else {
+            let ratio = (self.env_fast / thresh).clamp(0.0, 1.0);
+            // Smooth cubic curve down to -24 dB (0.06) during pauses
+            0.06 + 0.94 * ratio * ratio * ratio
+        };
+        let gate_coef = if target_gate > self.gate_gain { self.gate_atk } else { self.gate_rel };
+        self.gate_gain = gate_coef * self.gate_gain + (1.0 - gate_coef) * target_gate;
+
+        let denoised = self.presence.process(y) * self.gate_gain;
+
+        // 3) Gentle vocal leveler + soft limiter
+        self.comp_env = self.comp_c * self.comp_env + (1.0 - self.comp_c) * denoised.abs();
+        let makeup = if self.comp_env > 0.12 {
+            (0.22 / self.comp_env).clamp(0.65, 1.35)
+        } else {
+            1.35
+        };
+        (denoised * makeup).tanh()
+    }
+}
+
+/// Real-time per-channel speech denoiser & enhancer with instant click-free toggle.
 struct EnhanceSource<S: Source<Item = f32>> {
     inner: S,
     enabled: Arc<AtomicBool>,
-    hp_prev_x: f32,
-    hp_prev_y: f32,
-    lp_prev_y: f32,
+    channels: usize,
+    step: f32,
+    ch_idx: usize,
+    dsp: Vec<ChannelDsp>,
+    mix: f32,
 }
 
 impl<S: Source<Item = f32>> EnhanceSource<S> {
     fn new(inner: S, enabled: Arc<AtomicBool>) -> Self {
-        Self { inner, enabled, hp_prev_x: 0.0, hp_prev_y: 0.0, lp_prev_y: 0.0 }
+        let channels = (inner.channels() as usize).max(1);
+        let sr = (inner.sample_rate() as f32).max(8000.0);
+        let mix = if enabled.load(Ordering::Acquire) { 1.0 } else { 0.0 };
+        let dsp = (0..channels).map(|_| ChannelDsp::new(sr)).collect();
+        let step = 1.0 / (0.002 * sr).max(16.0);
+        Self { inner, enabled, channels, step, ch_idx: 0, dsp, mix }
     }
 }
 
@@ -53,19 +332,24 @@ impl<S: Source<Item = f32>> Iterator for EnhanceSource<S> {
     type Item = f32;
     fn next(&mut self) -> Option<f32> {
         let x = self.inner.next()?;
-        if !self.enabled.load(Ordering::Relaxed) {
-            return Some(x);
+        let ch = self.ch_idx;
+        self.ch_idx = (self.ch_idx + 1) % self.channels;
+
+        // Keep DSP filters warm on every sample so toggling ON/OFF is 100% instant & click-free
+        let wet = self.dsp[ch].process(x);
+        let want = if self.enabled.load(Ordering::Acquire) { 1.0 } else { 0.0 };
+        if self.mix < want {
+            self.mix = (self.mix + self.step).min(want);
+        } else if self.mix > want {
+            self.mix = (self.mix - self.step).max(want);
         }
-        // Simple 1-pole high-pass (~85Hz) to cut rumble/hum
-        let hp = 0.985 * (self.hp_prev_y + x - self.hp_prev_x);
-        self.hp_prev_x = x;
-        self.hp_prev_y = hp;
-        // 1-pole low-pass (~7.5kHz) to cut tape hiss
-        let lp = self.lp_prev_y + 0.55 * (hp - self.lp_prev_y);
-        self.lp_prev_y = lp;
-        // Gentle vocal gain + soft tanh limiter
-        let boosted = (lp * 1.35).tanh();
-        Some(boosted)
+        if self.mix <= 0.0001 {
+            Some(x)
+        } else if self.mix >= 0.9999 {
+            Some(wet)
+        } else {
+            Some(x + (wet - x) * self.mix)
+        }
     }
 }
 
@@ -75,9 +359,10 @@ impl<S: Source<Item = f32>> Source for EnhanceSource<S> {
     fn sample_rate(&self) -> u32 { self.inner.sample_rate() }
     fn total_duration(&self) -> Option<Duration> { self.inner.total_duration() }
     fn try_seek(&mut self, pos: Duration) -> Result<(), rodio::source::SeekError> {
-        self.hp_prev_x = 0.0;
-        self.hp_prev_y = 0.0;
-        self.lp_prev_y = 0.0;
+        for d in &mut self.dsp {
+            d.reset();
+        }
+        self.ch_idx = 0;
         self.inner.try_seek(pos)
     }
 }
@@ -86,9 +371,11 @@ pub struct AudioEngine {
     _stream: Option<OutputStream>,
     handle: Option<OutputStreamHandle>,
     sink: Arc<Mutex<Option<Sink>>>,
+    active_stream: Arc<Mutex<Option<Arc<StreamShared>>>>,
+    play_gen: Arc<AtomicU64>,
     pub enhance: Arc<AtomicBool>,
     pub loading: Arc<AtomicBool>,
-    /// Track length in milliseconds (0 = unknown). Filled once the file is decoded.
+    /// Track length in milliseconds (0 = unknown). Filled once headers are decoded.
     pub total_ms: Arc<AtomicU64>,
     pub volume: f32,
     pub speed: f32,
@@ -107,6 +394,8 @@ impl AudioEngine {
             _stream: stream,
             handle,
             sink: Arc::new(Mutex::new(None)),
+            active_stream: Arc::new(Mutex::new(None)),
+            play_gen: Arc::new(AtomicU64::new(0)),
             enhance: Arc::new(AtomicBool::new(enhance_on)),
             loading: Arc::new(AtomicBool::new(false)),
             total_ms: Arc::new(AtomicU64::new(0)),
@@ -121,7 +410,10 @@ impl AudioEngine {
     pub fn play_url(&mut self, url: String) {
         self.stop();
         let Some(handle) = self.handle.clone() else { return; };
+        let gen = self.play_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        let play_gen = self.play_gen.clone();
         let sink_arc = self.sink.clone();
+        let active_stream = self.active_stream.clone();
         let enhance = self.enhance.clone();
         let loading = self.loading.clone();
         let total_ms = self.total_ms.clone();
@@ -134,37 +426,151 @@ impl AudioEngine {
 
         std::thread::spawn(move || {
             let cache_path = audio_cache_path(&url);
-            let buf = std::fs::read(&cache_path).ok().filter(|b| !b.is_empty()).unwrap_or_else(|| {
-                let mut b = Vec::new();
-                if let Ok(resp) = ureq::get(&url).set("User-Agent", "AD-Quran/2.0").call() {
-                    use std::io::Read;
-                    let _ = resp.into_reader().read_to_end(&mut b);
+            // 1) Fast path: already cached offline on disk
+            if let Ok(buf) = std::fs::read(&cache_path) {
+                if !buf.is_empty() {
+                    if play_gen.load(Ordering::SeqCst) != gen {
+                        return;
+                    }
+                    let estimated = mp3_duration(&buf, Some(buf.len() as u64));
+                    if let Ok(dec) = Decoder::new(Cursor::new(buf)) {
+                        let dur = dec.total_duration().or(estimated);
+                        total_ms.store(dur.map(|d| d.as_millis() as u64).unwrap_or(0), Ordering::SeqCst);
+                        if let Ok(s) = Sink::try_new(&handle) {
+                            s.set_volume(vol);
+                            s.set_speed(spd);
+                            let src = EnhanceSource::new(dec.convert_samples::<f32>(), enhance);
+                            s.append(src);
+                            if play_gen.load(Ordering::SeqCst) == gen {
+                                if let Ok(mut guard) = sink_arc.lock() {
+                                    *guard = Some(s);
+                                }
+                            }
+                        }
+                    }
+                    if play_gen.load(Ordering::SeqCst) == gen {
+                        loading.store(false, Ordering::SeqCst);
+                    }
+                    return;
                 }
-                b
+            }
+
+            // 2) Streaming path: start playback after buffering ~64 KB while downloading in background
+            let agent = ureq::AgentBuilder::new()
+                .timeout_connect(Duration::from_secs(10))
+                .timeout_read(Duration::from_secs(20))
+                .build();
+            let resp = match agent.get(&url).set("User-Agent", "AD-Quran/2.0").call() {
+                Ok(r) => r,
+                Err(_) => {
+                    if play_gen.load(Ordering::SeqCst) == gen {
+                        loading.store(false, Ordering::SeqCst);
+                    }
+                    return;
+                }
+            };
+            if play_gen.load(Ordering::SeqCst) != gen {
+                return;
+            }
+            let content_len = resp
+                .header("Content-Length")
+                .and_then(|s| s.parse::<u64>().ok())
+                .filter(|&n| n > 0);
+            let shared = StreamShared::new(content_len);
+            if let Ok(mut g) = active_stream.lock() {
+                if let Some(old) = g.replace(shared.clone()) {
+                    old.cancel();
+                }
+            }
+
+            // Background chunk reader
+            let dl_shared = shared.clone();
+            let dl_gen = play_gen.clone();
+            let mut reader = resp.into_reader();
+            std::thread::spawn(move || {
+                let mut chunk = [0u8; 16 * 1024];
+                loop {
+                    if dl_gen.load(Ordering::SeqCst) != gen {
+                        dl_shared.cancel();
+                        return;
+                    }
+                    match reader.read(&mut chunk) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            if let Ok(mut st) = dl_shared.state.lock() {
+                                if st.cancelled {
+                                    return;
+                                }
+                                st.data.extend_from_slice(&chunk[..n]);
+                                dl_shared.cvar.notify_all();
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+                if let Ok(mut st) = dl_shared.state.lock() {
+                    if st.total_len.is_none() {
+                        st.total_len = Some(st.data.len() as u64);
+                    }
+                    st.finished = true;
+                    dl_shared.cvar.notify_all();
+                }
             });
-            loading.store(false, Ordering::SeqCst);
-            if buf.is_empty() { return; }
-            let estimated = mp3_duration(&buf);
-            if let Ok(dec) = Decoder::new(Cursor::new(buf)) {
-                let dur = dec.total_duration().or(estimated);
-                total_ms.store(dur.map(|d| d.as_millis() as u64).unwrap_or(0), Ordering::SeqCst);
+
+            // Wait only for initial prebuffer (~64 KB) before starting playback!
+            let Some((head, total_len)) = shared.wait_prebuffer(PREBUFFER_BYTES) else {
+                if play_gen.load(Ordering::SeqCst) == gen {
+                    loading.store(false, Ordering::SeqCst);
+                }
+                return;
+            };
+            if play_gen.load(Ordering::SeqCst) != gen {
+                shared.cancel();
+                return;
+            }
+
+            let estimated = mp3_duration(&head, total_len);
+            if let Some(d) = estimated {
+                total_ms.store(d.as_millis() as u64, Ordering::SeqCst);
+            }
+
+            let stream_reader = StreamReader::new(shared.clone());
+            if let Ok(dec) = Decoder::new(stream_reader) {
+                if let Some(d) = dec.total_duration().or(estimated) {
+                    total_ms.store(d.as_millis() as u64, Ordering::SeqCst);
+                }
                 if let Ok(s) = Sink::try_new(&handle) {
                     s.set_volume(vol);
                     s.set_speed(spd);
                     let src = EnhanceSource::new(dec.convert_samples::<f32>(), enhance);
                     s.append(src);
-                    if let Ok(mut guard) = sink_arc.lock() {
-                        *guard = Some(s);
+                    if play_gen.load(Ordering::SeqCst) == gen {
+                        if let Ok(mut guard) = sink_arc.lock() {
+                            *guard = Some(s);
+                        }
+                    } else {
+                        s.stop();
+                        shared.cancel();
                     }
                 }
+            }
+            if play_gen.load(Ordering::SeqCst) == gen {
+                loading.store(false, Ordering::SeqCst);
             }
         });
     }
 
     pub fn stop(&mut self) {
+        self.play_gen.fetch_add(1, Ordering::SeqCst);
+        if let Ok(mut g) = self.active_stream.lock() {
+            if let Some(st) = g.take() {
+                st.cancel();
+            }
+        }
         if let Ok(mut g) = self.sink.lock() {
             if let Some(s) = g.take() { s.stop(); }
         }
+        self.loading.store(false, Ordering::SeqCst);
         self.started_at = None;
         self.paused_elapsed = Duration::ZERO;
         self.total_ms.store(0, Ordering::SeqCst);
@@ -248,9 +654,8 @@ impl AudioEngine {
     }
 }
 
-
-/// Cheap MP3 length estimate (CBR from the first frame, or VBR via the Xing/Info frame count).
-fn mp3_duration(d: &[u8]) -> Option<Duration> {
+/// Cheap MP3 length estimate (VBR via Xing/Info frame count, or CBR from first frame + total_len).
+fn mp3_duration(d: &[u8], total_len: Option<u64>) -> Option<Duration> {
     let mut off = 0usize;
     if d.len() > 10 && &d[0..3] == b"ID3" {
         off = 10 + (((d[6] & 0x7f) as usize) << 21 | ((d[7] & 0x7f) as usize) << 14 | ((d[8] & 0x7f) as usize) << 7 | (d[9] & 0x7f) as usize);
@@ -279,11 +684,32 @@ fn mp3_duration(d: &[u8]) -> Option<Duration> {
                         return Some(Duration::from_secs_f64(frames * spf / sr as f64));
                     }
                 }
-                let bytes = (d.len() - i) as f64;
+                let file_len = total_len.unwrap_or(d.len() as u64) as f64;
+                let bytes = (file_len - i as f64).max(0.0);
                 return Some(Duration::from_secs_f64(bytes * 8.0 / (kbps as f64 * 1000.0)));
             }
         }
         i += 1;
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stream_reader_starts_without_waiting_for_eof() {
+        let shared = StreamShared::new(Some(10 * 1024 * 1024));
+        {
+            let mut st = shared.state.lock().unwrap();
+            st.data.extend_from_slice(&[0xAB; 1024]);
+        }
+        let mut r = StreamReader::new(shared.clone());
+        let mut buf = [0u8; 512];
+        let n = r.read(&mut buf).unwrap();
+        assert_eq!(n, 512);
+        assert_eq!(r.seek(SeekFrom::End(0)).unwrap(), 10 * 1024 * 1024);
+        shared.cancel();
+    }
 }

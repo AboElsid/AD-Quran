@@ -185,6 +185,16 @@ pub struct LikedItem {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct LikedEpisode {
+    pub pod_id: String,
+    pub pod_title: String,
+    pub speaker: String,
+    pub cover: String,
+    pub ep_name: String,
+    pub url: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AppSettings {
     pub enhance: bool,
     pub autoplay: bool,
@@ -218,6 +228,15 @@ pub fn load_liked() -> Vec<LikedItem> {
 }
 pub fn save_liked(items: &[LikedItem]) {
     let p = cache_root().join("liked.json");
+    if let Ok(j) = serde_json::to_string_pretty(items) { let _ = std::fs::write(p, j); }
+}
+
+pub fn load_liked_episodes() -> Vec<LikedEpisode> {
+    let p = cache_root().join("liked_episodes.json");
+    std::fs::read_to_string(p).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+}
+pub fn save_liked_episodes(items: &[LikedEpisode]) {
+    let p = cache_root().join("liked_episodes.json");
     if let Ok(j) = serde_json::to_string_pretty(items) { let _ = std::fs::write(p, j); }
 }
 

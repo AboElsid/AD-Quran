@@ -17,8 +17,8 @@ use eframe::egui::{
 
 use audio::AudioEngine;
 use data::{
-    ar, fetch_podcast_episodes, load_liked, load_settings, save_liked, save_settings, surah_cover, AppSettings,
-    Episode, ImageStore, LikedItem, PODCASTS, RECITERS, SURAHS,
+    ar, fetch_podcast_episodes, load_liked, load_liked_episodes, load_settings, save_liked, save_liked_episodes,
+    save_settings, surah_cover, AppSettings, Episode, ImageStore, LikedEpisode, LikedItem, PODCASTS, RECITERS, SURAHS,
 };
 
 const FONT_BYTES: &[u8] = include_bytes!("ui/font.ttf");
@@ -469,7 +469,7 @@ enum View {
 #[derive(Clone)]
 enum Track {
     Surah { rec_idx: usize, num: usize },
-    PodcastEp { pod_idx: usize, ep_idx: usize, title: String },
+    PodcastEp { pod_idx: usize, ep_idx: usize, title: String, url: String },
 }
 
 enum Art<'a> {
@@ -493,11 +493,13 @@ struct AdQuranApp {
     scrub: Option<f32>,
     settings: AppSettings,
     liked: Vec<LikedItem>,
+    liked_eps: Vec<LikedEpisode>,
     images: ImageStore,
     logo_tex: Option<egui::TextureHandle>,
     audio: AudioEngine,
     discord: discord::DiscordRpc,
     updater: updater::Updater,
+    show_update_notes: bool,
     sleep_until: Option<std::time::Instant>,
     azkar_evening: bool,
     azkar_counts: HashMap<usize, u8>,
@@ -559,11 +561,13 @@ impl AdQuranApp {
             scrub: None,
             settings,
             liked: load_liked(),
+            liked_eps: load_liked_episodes(),
             images: ImageStore::new(),
             logo_tex,
             audio,
             discord: discord::DiscordRpc::new("1576038189687246965"),
             updater: updater::Updater::check_in_background(),
+            show_update_notes: false,
             sleep_until: None,
             azkar_evening: false,
             azkar_counts: HashMap::new(),
@@ -608,11 +612,30 @@ impl AdQuranApp {
         let id = PODCASTS[pod_idx].id;
         let ep_opt = self.pod_eps.lock().ok().and_then(|m| m.get(id).and_then(|v| v.get(ep_idx).cloned()));
         if let Some(ep) = ep_opt {
-            self.track = Some(Track::PodcastEp { pod_idx, ep_idx, title: ep.name });
+            self.track = Some(Track::PodcastEp { pod_idx, ep_idx, title: ep.name, url: ep.url.clone() });
             self.scrub = None;
             self.audio.play_url(ep.url);
             self.sync_discord();
         }
+    }
+
+    fn play_liked_episode(&mut self, item: &LikedEpisode) {
+        let pod_idx = PODCASTS.iter().position(|p| p.id == item.pod_id).unwrap_or(0);
+        let ep_idx = self
+            .pod_eps
+            .lock()
+            .ok()
+            .and_then(|m| m.get(PODCASTS[pod_idx].id).and_then(|v| v.iter().position(|e| e.url == item.url)))
+            .unwrap_or(0);
+        self.track = Some(Track::PodcastEp {
+            pod_idx,
+            ep_idx,
+            title: item.ep_name.clone(),
+            url: item.url.clone(),
+        });
+        self.scrub = None;
+        self.audio.play_url(item.url.clone());
+        self.sync_discord();
     }
 
     fn ensure_podcast_loaded(&self, ctx: &egui::Context, pod_idx: usize) {
@@ -658,6 +681,32 @@ impl AdQuranApp {
         save_liked(&self.liked);
     }
 
+    fn is_liked_ep(&self, url: &str) -> bool {
+        self.liked_eps.iter().any(|x| x.url == url)
+    }
+
+    fn toggle_like_ep(&mut self, pod_idx: usize, ep_name: String, url: String) {
+        if let Some(pos) = self.liked_eps.iter().position(|x| x.url == url) {
+            self.liked_eps.remove(pos);
+            audio::remove_offline(&url);
+        } else {
+            let pd = &PODCASTS[pod_idx];
+            self.liked_eps.insert(
+                0,
+                LikedEpisode {
+                    pod_id: pd.id.to_string(),
+                    pod_title: pd.title.to_string(),
+                    speaker: pd.speaker.to_string(),
+                    cover: pd.cover.to_string(),
+                    ep_name,
+                    url: url.clone(),
+                },
+            );
+            audio::download_offline(url);
+        }
+        save_liked_episodes(&self.liked_eps);
+    }
+
     fn play_next(&mut self) {
         let Some(t) = self.track.clone() else { return };
         match t {
@@ -692,6 +741,10 @@ impl AdQuranApp {
 
     fn is_playing_ep(&self, pod: usize, ep: usize) -> bool {
         matches!(self.track, Some(Track::PodcastEp { pod_idx, ep_idx, .. }) if pod_idx == pod && ep_idx == ep)
+    }
+
+    fn is_playing_ep_url(&self, url: &str) -> bool {
+        matches!(&self.track, Some(Track::PodcastEp { url: u, .. }) if u == url)
     }
 
     fn view_key(&self) -> String {
@@ -1042,21 +1095,60 @@ impl eframe::App for AdQuranApp {
             // Auto-update banner (only shown when a newer GitHub Release exists)
             let upd = self.updater.available.lock().ok().and_then(|g| g.clone());
             if let Some(info) = upd {
-                let (urect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 44.0), Sense::hover());
-                let up = ui.painter().clone();
-                up.rect_filled(urect, 12.0, GOLD.gamma_multiply(0.18));
-                up.rect_stroke(urect, 12.0, Stroke::new(1.0_f32, GOLD.gamma_multiply(0.6)));
+                let has_notes = !info.notes.is_empty();
                 let is_dl = self.updater.downloading.load(Ordering::Relaxed);
+                let banner_h = if has_notes && !is_dl { 62.0 } else { 46.0 };
+                let (urect, _) = ui.allocate_exact_size(vec2(ui.available_width(), banner_h), Sense::hover());
+                let up = ui.painter().clone();
+                up.rect_filled(urect, 14.0, GOLD.gamma_multiply(0.16));
+                up.rect_stroke(urect, 14.0, Stroke::new(1.0_f32, GOLD.gamma_multiply(0.55)));
                 let msg = if is_dl {
                     format!("جاري تحميل التحديث {} وتثبيته تلقائياً...", info.version)
                 } else {
                     format!("يوجد تحديث جديد ({}) متاح الآن لـ AD Quran", info.version)
                 };
-                txt(&up, pos2(urect.right() - 16.0, urect.center().y), Align2::RIGHT_CENTER, &msg, 13.5, TEXT, urect.width() - 160.0);
+                let btns_w = if is_dl { 32.0 } else if has_notes { 275.0 } else { 150.0 };
+                let text_w = (urect.width() - btns_w).max(140.0);
+                if has_notes && !is_dl {
+                    txt(&up, pos2(urect.right() - 16.0, urect.center().y - 11.0), Align2::RIGHT_CENTER, &msg, 14.0, TEXT, text_w);
+                    txt(&up, pos2(urect.right() - 16.0, urect.center().y + 12.0), Align2::RIGHT_CENTER, &info.notes[0], 12.5, MUTED, text_w);
+                } else {
+                    txt(&up, pos2(urect.right() - 16.0, urect.center().y), Align2::RIGHT_CENTER, &msg, 13.5, TEXT, text_w);
+                }
                 if !is_dl {
-                    let (ubtn, _) = pill_abs(ui, urect.left() + 120.0, urect.center().y, "تحديث الآن", true, false);
+                    let (ubtn, _) = pill_abs(ui, urect.left() + 132.0, urect.center().y, "تحديث الآن", true, false);
                     if ubtn.clicked() {
-                        self.updater.start_silent_update(info.download_url);
+                        self.updater.start_silent_update(info.download_url.clone());
+                    }
+                    if has_notes {
+                        let lbl = if self.show_update_notes { "إخفاء" } else { "ما الجديد؟" };
+                        let (nbtn, _) = pill_abs(ui, urect.left() + 256.0, urect.center().y, lbl, false, false);
+                        if nbtn.clicked() {
+                            self.show_update_notes = !self.show_update_notes;
+                        }
+                    }
+                }
+                if self.show_update_notes && has_notes {
+                    ui.add_space(6.0);
+                    let row_h = 24.0;
+                    let card_h = 34.0 + info.notes.len() as f32 * row_h;
+                    let (nrect, _) = ui.allocate_exact_size(vec2(ui.available_width(), card_h), Sense::hover());
+                    let np = ui.painter().clone();
+                    np.rect_filled(nrect, 14.0, CARD);
+                    np.rect_stroke(nrect, 14.0, Stroke::new(1.0_f32, Color32::from_white_alpha(18)));
+                    txt(
+                        &np,
+                        pos2(nrect.right() - 16.0, nrect.top() + 16.0),
+                        Align2::RIGHT_CENTER,
+                        &format!("ما الجديد في الإصدار {}:", info.version),
+                        13.0,
+                        GOLD_HI,
+                        nrect.width() - 32.0,
+                    );
+                    for (i, line) in info.notes.iter().enumerate() {
+                        let y = nrect.top() + 38.0 + i as f32 * row_h;
+                        np.circle_filled(pos2(nrect.right() - 20.0, y), 3.0, GOLD);
+                        txt(&np, pos2(nrect.right() - 32.0, y), Align2::RIGHT_CENTER, line, 12.5, TEXT, nrect.width() - 52.0);
                     }
                 }
                 ui.add_space(8.0);
@@ -1309,9 +1401,23 @@ impl AdQuranApp {
                 let cy = rect.center().y;
 
                 // ── right: track info ──
+                enum PlayerLike {
+                    Surah(usize, usize),
+                    Podcast(usize, String, String),
+                }
                 let (title, sub, art_url, like_key) = match &self.track {
-                    Some(Track::Surah { rec_idx, num }) => (format!("سورة {}", SURAHS[*num - 1]), RECITERS[*rec_idx].name.to_string(), RECITERS[*rec_idx].image, Some((*rec_idx, *num))),
-                    Some(Track::PodcastEp { pod_idx, title, .. }) => (title.clone(), PODCASTS[*pod_idx].speaker.to_string(), PODCASTS[*pod_idx].cover, None),
+                    Some(Track::Surah { rec_idx, num }) => (
+                        format!("سورة {}", SURAHS[*num - 1]),
+                        RECITERS[*rec_idx].name.to_string(),
+                        RECITERS[*rec_idx].image,
+                        Some(PlayerLike::Surah(*rec_idx, *num)),
+                    ),
+                    Some(Track::PodcastEp { pod_idx, title, url, .. }) => (
+                        title.clone(),
+                        PODCASTS[*pod_idx].speaker.to_string(),
+                        PODCASTS[*pod_idx].cover,
+                        Some(PlayerLike::Podcast(*pod_idx, title.clone(), url.clone())),
+                    ),
                     None => ("اختر سورة للاستماع".to_string(), "ابدأ بأي قارئ من القائمة".to_string(), RECITERS[0].image, None),
                 };
                 let art = Rect::from_center_size(pos2(rect.right() - 30.0, cy), Vec2::splat(62.0));
@@ -1319,8 +1425,11 @@ impl AdQuranApp {
                 let xr = art.left() - 16.0;
                 let tr = txt(&p, pos2(xr, cy - 11.0), Align2::RIGHT_CENTER, &title, 15.5, TEXT, 200.0);
                 txt(&p, pos2(xr, cy + 11.0), Align2::RIGHT_CENTER, &sub, 12.5, MUTED, 200.0);
-                if let Some((ri, n)) = like_key {
-                    let liked = self.is_liked(RECITERS[ri].id, n);
+                if let Some(lk) = like_key {
+                    let liked = match &lk {
+                        PlayerLike::Surah(ri, n) => self.is_liked(RECITERS[*ri].id, *n),
+                        PlayerLike::Podcast(_, _, u) => self.is_liked_ep(u),
+                    };
                     let r = icon_btn(ui, pos2(tr.left() - 22.0, cy - 11.0), 34.0, "pl_heart", |p, c, t| {
                         if liked {
                             ic_heart(p, c, 18.0 * (1.0 + 0.12 * t), ROSE, true);
@@ -1329,7 +1438,10 @@ impl AdQuranApp {
                         }
                     });
                     if r.clicked() {
-                        self.toggle_like(ri, n);
+                        match lk {
+                            PlayerLike::Surah(ri, n) => self.toggle_like(ri, n),
+                            PlayerLike::Podcast(pi, ep_name, u) => self.toggle_like_ep(pi, ep_name, u),
+                        }
                     }
                 }
 
@@ -1606,10 +1718,14 @@ impl AdQuranApp {
             }
             Some(list) => {
                 for (i, ep) in list.iter().enumerate() {
-                    let playing = self.is_playing_ep(idx, i);
-                    let (go, _) = self.list_row(ui, ("ep", i), Some(i + 1), &ep.name, "", playing, None);
+                    let playing = self.is_playing_ep(idx, i) || self.is_playing_ep_url(&ep.url);
+                    let liked = self.is_liked_ep(&ep.url);
+                    let (go, heart) = self.list_row(ui, ("ep", i), Some(i + 1), &ep.name, "", playing, Some(liked));
                     if go {
                         self.play_episode(idx, i);
+                    }
+                    if heart {
+                        self.toggle_like_ep(idx, ep.name.clone(), ep.url.clone());
                     }
                 }
             }
@@ -1617,32 +1733,61 @@ impl AdQuranApp {
     }
 
     fn ui_liked(&mut self, ui: &mut egui::Ui) {
-        let count = format!("{} سورة", self.liked.len());
-        let first = self.liked.first().map(|x| (RECITERS.iter().position(|r| r.id == x.rec_id).unwrap_or(0), x.num));
-        let acts: &[(&str, bool, bool)] = if first.is_some() { &[("تشغيل الكل", true, true)] } else { &[] };
-        if self.banner(ui, 232.0, Art::Heart, "قائمة تشغيل", "السور المفضلة", &count, Color32::from_rgb(92, 22, 40), acts).is_some() {
-            if let Some((ri, n)) = first {
+        let count = match (self.liked.len(), self.liked_eps.len()) {
+            (s, 0) => format!("{} سورة", s),
+            (0, e) => format!("{} حلقة بودكاست", e),
+            (s, e) => format!("{} سورة · {} حلقة بودكاست", s, e),
+        };
+        let first_surah = self.liked.first().map(|x| (RECITERS.iter().position(|r| r.id == x.rec_id).unwrap_or(0), x.num));
+        let first_ep = self.liked_eps.first().cloned();
+        let has_any = first_surah.is_some() || first_ep.is_some();
+        let acts: &[(&str, bool, bool)] = if has_any { &[("تشغيل الكل", true, true)] } else { &[] };
+        if self.banner(ui, 232.0, Art::Heart, "قائمة تشغيل", "المفضلة", &count, Color32::from_rgb(92, 22, 40), acts).is_some() {
+            if let Some((ri, n)) = first_surah {
                 self.play_surah(ri, n);
+            } else if let Some(ep) = first_ep {
+                self.play_liked_episode(&ep);
             }
         }
         ui.add_space(22.0);
-        if self.liked.is_empty() {
+        if self.liked.is_empty() && self.liked_eps.is_empty() {
             let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 120.0), Sense::hover());
             let p = ui.painter().clone();
             ic_heart(&p, pos2(rect.center().x, rect.center().y - 22.0), 30.0, MUTED.gamma_multiply(0.5), false);
-            txt(&p, pos2(rect.center().x, rect.center().y + 20.0), Align2::CENTER_CENTER, "لم تضف أي سورة بعد — اضغط على القلب بجانب أي سورة", 14.5, MUTED, rect.width());
+            txt(&p, pos2(rect.center().x, rect.center().y + 20.0), Align2::CENTER_CENTER, "لم تضف أي سورة أو حلقة بعد — اضغط على القلب بجانب أي سورة أو حلقة بودكاست", 14.5, MUTED, rect.width());
             return;
         }
-        let snapshot = self.liked.clone();
-        for (i, item) in snapshot.iter().enumerate() {
-            let rec_idx = RECITERS.iter().position(|r| r.id == item.rec_id).unwrap_or(0);
-            let playing = self.is_playing_surah(rec_idx, item.num);
-            let (go, heart) = self.list_row(ui, ("lk", i), Some(i + 1), &format!("سورة {}", SURAHS[item.num - 1]), &item.rec_name, playing, Some(true));
-            if go {
-                self.play_surah(rec_idx, item.num);
+        if !self.liked.is_empty() {
+            if !self.liked_eps.is_empty() {
+                self.section(ui, "السور المفضلة", None);
             }
-            if heart {
-                self.toggle_like(rec_idx, item.num);
+            let snapshot = self.liked.clone();
+            for (i, item) in snapshot.iter().enumerate() {
+                let rec_idx = RECITERS.iter().position(|r| r.id == item.rec_id).unwrap_or(0);
+                let playing = self.is_playing_surah(rec_idx, item.num);
+                let (go, heart) = self.list_row(ui, ("lk", i), Some(i + 1), &format!("سورة {}", SURAHS[item.num - 1]), &item.rec_name, playing, Some(true));
+                if go {
+                    self.play_surah(rec_idx, item.num);
+                }
+                if heart {
+                    self.toggle_like(rec_idx, item.num);
+                }
+            }
+        }
+        if !self.liked_eps.is_empty() {
+            self.section(ui, "حلقات البودكاست المفضلة", None);
+            let ep_snap = self.liked_eps.clone();
+            for (i, item) in ep_snap.iter().enumerate() {
+                let playing = self.is_playing_ep_url(&item.url);
+                let sub = format!("{} · {}", item.speaker, item.pod_title);
+                let (go, heart) = self.list_row(ui, ("lkep", i), Some(i + 1), &item.ep_name, &sub, playing, Some(true));
+                if go {
+                    self.play_liked_episode(item);
+                }
+                if heart {
+                    let pod_idx = PODCASTS.iter().position(|p| p.id == item.pod_id).unwrap_or(0);
+                    self.toggle_like_ep(pod_idx, item.ep_name.clone(), item.url.clone());
+                }
             }
         }
     }
