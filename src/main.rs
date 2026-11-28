@@ -618,7 +618,7 @@ impl AdQuranApp {
             liked_eps: load_liked_episodes(),
             progress: load_progress(),
             last_prog_save: std::time::Instant::now(),
-            lyrics_mode: LyricsMode::Tafsir,
+            lyrics_mode: LyricsMode::AyahOnly,
             ayah_cache: Arc::new(Mutex::new(HashMap::new())),
             ayah_loading: Arc::new(Mutex::new(HashMap::new())),
             timing_cache: Arc::new(Mutex::new(HashMap::new())),
@@ -1209,37 +1209,52 @@ impl eframe::App for AdQuranApp {
         self.now_panel(ctx);
 
         // Main content
-        egui::CentralPanel::default().frame(egui::Frame::none().fill(SURFACE).inner_margin(Margin { left: 30.0, right: 30.0, top: 4.0, bottom: 0.0 })).show(ctx, |ui| {
+        let is_lyrics_view = self.view == View::Lyrics;
+        let panel_bg = if is_lyrics_view { Color32::from_rgb(44, 22, 34) } else { SURFACE };
+        egui::CentralPanel::default().frame(egui::Frame::none().fill(panel_bg).inner_margin(Margin { left: 30.0, right: 30.0, top: 4.0, bottom: 0.0 })).show(ctx, |ui| {
             let full = ctx.available_rect();
-            let glow = Rect::from_min_size(full.min, vec2(full.width(), 360.0_f32.min(full.height())));
             let p = ui.painter();
-            let (c0, c1) = (mix(SURFACE, WINE, 0.14), SURFACE);
-            let mut m = Mesh::default();
-            m.colored_vertex(glow.left_top(), c0);
-            m.colored_vertex(glow.right_top(), c0);
-            m.colored_vertex(glow.left_bottom(), c1);
-            m.colored_vertex(glow.right_bottom(), c1);
-            m.add_triangle(0, 1, 2);
-            m.add_triangle(1, 3, 2);
-            p.add(Shape::mesh(m));
+            if is_lyrics_view {
+                // Spotify-style immersive full-canvas atmospheric gradient
+                let (c0, c1) = (Color32::from_rgb(66, 30, 46), Color32::from_rgb(26, 13, 21));
+                let mut m = Mesh::default();
+                m.colored_vertex(full.left_top(), c0);
+                m.colored_vertex(full.right_top(), c0);
+                m.colored_vertex(full.left_bottom(), c1);
+                m.colored_vertex(full.right_bottom(), c1);
+                m.add_triangle(0, 1, 2);
+                m.add_triangle(1, 3, 2);
+                p.add(Shape::mesh(m));
+            } else {
+                let glow = Rect::from_min_size(full.min, vec2(full.width(), 360.0_f32.min(full.height())));
+                let (c0, c1) = (mix(SURFACE, WINE, 0.14), SURFACE);
+                let mut m = Mesh::default();
+                m.colored_vertex(glow.left_top(), c0);
+                m.colored_vertex(glow.right_top(), c0);
+                m.colored_vertex(glow.left_bottom(), c1);
+                m.colored_vertex(glow.right_bottom(), c1);
+                m.add_triangle(0, 1, 2);
+                m.add_triangle(1, 3, 2);
+                p.add(Shape::mesh(m));
 
-            // Subtle Islamic geometric star lattice behind ALL content, fading smoothly top-to-bottom
-            let pat_h = 460.0_f32.min(full.height());
-            let step = 56.0_f32;
-            let mut py = full.top() + 28.0;
-            while py < full.top() + pat_h {
-                let t = ((py - full.top()) / pat_h).clamp(0.0, 1.0);
-                let fade = (1.0 - t).powf(2.0);
-                let al = (7.0 * fade) as u8;
-                if al > 0 {
-                    let st = Stroke::new(1.0_f32, Color32::from_white_alpha(al));
-                    let mut px = full.right() - 28.0;
-                    while px > full.left() - step {
-                        star8(p, pos2(px, py), 13.0, st);
-                        px -= step;
+                // Subtle Islamic geometric star lattice behind ALL content, fading smoothly top-to-bottom
+                let pat_h = 460.0_f32.min(full.height());
+                let step = 56.0_f32;
+                let mut py = full.top() + 28.0;
+                while py < full.top() + pat_h {
+                    let t = ((py - full.top()) / pat_h).clamp(0.0, 1.0);
+                    let fade = (1.0 - t).powf(2.0);
+                    let al = (7.0 * fade) as u8;
+                    if al > 0 {
+                        let st = Stroke::new(1.0_f32, Color32::from_white_alpha(al));
+                        let mut px = full.right() - 28.0;
+                        while px > full.left() - step {
+                            star8(p, pos2(px, py), 13.0, st);
+                            px -= step;
+                        }
                     }
+                    py += step;
                 }
-                py += step;
             }
 
             let key = self.view_key();
@@ -1491,66 +1506,175 @@ impl AdQuranApp {
 
     fn now_panel(&mut self, ctx: &egui::Context) {
         let Some(track) = self.track.clone() else { return };
-        if ctx.screen_rect().width() < 1100.0 {
+        if self.view == View::Lyrics || ctx.screen_rect().width() < 1100.0 {
             return;
         }
         egui::SidePanel::left("now_panel")
             .exact_width(330.0)
             .frame(egui::Frame::none().fill(BG).inner_margin(Margin::symmetric(22.0, 10.0)))
             .show(ctx, |ui| {
-                let w = ui.available_width();
-                let (hr, _) = ui.allocate_exact_size(vec2(w, 30.0), Sense::hover());
-                txt(&ui.painter().clone(), hr.right_center(), Align2::RIGHT_CENTER, "يُشغَّل الآن", 14.0, MUTED, w);
-                ui.add_space(8.0);
-                let (art_rect, _) = ui.allocate_exact_size(Vec2::splat(w), Sense::hover());
-                ui.painter().add(Shadow { offset: vec2(0.0, 16.0), blur: 36.0, spread: 0.0, color: Color32::from_black_alpha(160) }.as_shape(art_rect, Rounding::same(22.0)));
-                match &track {
-                    Track::Surah { num, .. } => self.cover_art(ui, art_rect, *num, 22.0),
-                    Track::PodcastEp { pod_idx, .. } => self.image_box(ui, art_rect, PODCASTS[*pod_idx].cover, 22.0, PODCASTS[*pod_idx].title),
-                }
-                ui.add_space(20.0);
-                let (title, sub) = match &track {
-                    Track::Surah { rec_idx, num } => (format!("سورة {}", SURAHS[*num - 1]), RECITERS[*rec_idx].name.to_string()),
-                    Track::PodcastEp { pod_idx, title, .. } => (title.clone(), PODCASTS[*pod_idx].speaker.to_string()),
-                };
-                let (r1, _) = ui.allocate_exact_size(vec2(w, 36.0), Sense::hover());
-                txt(&ui.painter().clone(), r1.right_center(), Align2::RIGHT_CENTER, &title, 25.0, TEXT, w);
-                let (r2, _) = ui.allocate_exact_size(vec2(w, 26.0), Sense::hover());
-                txt(&ui.painter().clone(), r2.right_center(), Align2::RIGHT_CENTER, &sub, 14.5, MUTED, w);
-                ui.add_space(18.0);
+                egui::ScrollArea::vertical()
+                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        let w = ui.available_width();
+                        let (hr, _) = ui.allocate_exact_size(vec2(w, 30.0), Sense::hover());
+                        txt(&ui.painter().clone(), hr.right_center(), Align2::RIGHT_CENTER, "يُشغَّل الآن", 14.0, MUTED, w);
+                        ui.add_space(8.0);
+                        let (art_rect, _) = ui.allocate_exact_size(Vec2::splat(w), Sense::hover());
+                        ui.painter().add(Shadow { offset: vec2(0.0, 16.0), blur: 36.0, spread: 0.0, color: Color32::from_black_alpha(160) }.as_shape(art_rect, Rounding::same(22.0)));
+                        match &track {
+                            Track::Surah { num, .. } => self.cover_art(ui, art_rect, *num, 22.0),
+                            Track::PodcastEp { pod_idx, .. } => self.image_box(ui, art_rect, PODCASTS[*pod_idx].cover, 22.0, PODCASTS[*pod_idx].title),
+                        }
+                        ui.add_space(18.0);
+                        let (title, sub) = match &track {
+                            Track::Surah { rec_idx, num } => (format!("سورة {}", SURAHS[*num - 1]), RECITERS[*rec_idx].name.to_string()),
+                            Track::PodcastEp { pod_idx, title, .. } => (title.clone(), PODCASTS[*pod_idx].speaker.to_string()),
+                        };
+                        let (r1, _) = ui.allocate_exact_size(vec2(w, 34.0), Sense::hover());
+                        txt(&ui.painter().clone(), r1.right_center(), Align2::RIGHT_CENTER, &title, 24.0, TEXT, w);
+                        let (r2, _) = ui.allocate_exact_size(vec2(w, 24.0), Sense::hover());
+                        txt(&ui.painter().clone(), r2.right_center(), Align2::RIGHT_CENTER, &sub, 14.0, MUTED, w);
+                        ui.add_space(14.0);
 
-                match track {
-                    Track::Surah { rec_idx, num } => {
-                        self.info_card(ui, "np_info", "بيانات التلاوة", RECITERS[rec_idx].riwayah, false);
-                        ui.add_space(10.0);
-                        let next = (num % 114) + 1;
-                        if self.info_card(ui, "np_next", "التالي في القائمة", &format!("سورة {}", SURAHS[next - 1]), true).clicked() {
-                            self.play_surah(rec_idx, next);
+                        match track {
+                            Track::Surah { rec_idx, num } => {
+                                // Spotify-style Live Mini Synced Ayahs Card
+                                self.mini_lyrics_card(ui, ctx, rec_idx, num, w);
+                                ui.add_space(12.0);
+                                self.info_card(ui, "np_info", "بيانات التلاوة", RECITERS[rec_idx].riwayah, false);
+                                ui.add_space(10.0);
+                                let next = (num % 114) + 1;
+                                if self.info_card(ui, "np_next", "التالي في القائمة", &format!("سورة {}", SURAHS[next - 1]), true).clicked() {
+                                    self.play_surah(rec_idx, next);
+                                }
+                            }
+                            Track::PodcastEp { pod_idx, ep_idx, .. } => {
+                                self.info_card(ui, "np_info", "السلسلة", PODCASTS[pod_idx].title, false);
+                                ui.add_space(10.0);
+                                let next_ep_title = self
+                                    .pod_eps
+                                    .lock()
+                                    .ok()
+                                    .and_then(|m| {
+                                        m.get(PODCASTS[pod_idx].id).and_then(|v| {
+                                            if v.is_empty() {
+                                                None
+                                            } else {
+                                                Some(v[(ep_idx + 1) % v.len()].name.clone())
+                                            }
+                                        })
+                                    })
+                                    .unwrap_or_else(|| "تشغيل الحلقة التالية".to_string());
+                                if self.info_card(ui, "np_next", "الحلقة التالية", &next_ep_title, true).clicked() {
+                                    self.play_next();
+                                }
+                            }
                         }
-                    }
-                    Track::PodcastEp { pod_idx, ep_idx, .. } => {
-                        self.info_card(ui, "np_info", "السلسلة", PODCASTS[pod_idx].title, false);
-                        ui.add_space(10.0);
-                        let next_ep_title = self
-                            .pod_eps
-                            .lock()
-                            .ok()
-                            .and_then(|m| {
-                                m.get(PODCASTS[pod_idx].id).and_then(|v| {
-                                    if v.is_empty() {
-                                        None
-                                    } else {
-                                        Some(v[(ep_idx + 1) % v.len()].name.clone())
-                                    }
-                                })
-                            })
-                            .unwrap_or_else(|| "تشغيل الحلقة التالية".to_string());
-                        if self.info_card(ui, "np_next", "الحلقة التالية", &next_ep_title, true).clicked() {
-                            self.play_next();
-                        }
+                        ui.add_space(12.0);
+                    });
+            });
+    }
+
+    /// Compact Spotify-style live synced Ayahs card inside the Now-Playing sidebar.
+    fn mini_lyrics_card(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, rec_idx: usize, num: usize, w: f32) {
+        let rec = &RECITERS[rec_idx];
+        self.ensure_surah_lyrics_loaded(ctx, rec.id, num);
+        let ayahs = self.ayah_cache.lock().ok().and_then(|m| m.get(&num).cloned());
+        let timings = self.timing_cache.lock().ok().and_then(|m| m.get(&(rec.id, num)).cloned());
+
+        let card_h = 264.0;
+        let (rect, _) = ui.allocate_exact_size(vec2(w, card_h), Sense::hover());
+        let p = ui.painter().clone();
+        rounded_grad(&p, rect, 18.0, |q| {
+            let t = ((q.y - rect.top()) / rect.height()).clamp(0.0, 1.0);
+            mix(Color32::from_rgb(66, 30, 44), Color32::from_rgb(38, 18, 28), t)
+        });
+        p.rect_stroke(rect, 18.0, Stroke::new(1.0_f32, Color32::from_white_alpha(20)));
+
+        // Header: "الآيات" + expand pill
+        txt(&p, pos2(rect.right() - 16.0, rect.top() + 22.0), Align2::RIGHT_CENTER, "الآيات", 13.5, Color32::from_white_alpha(220), 120.0);
+        let exp_r = Rect::from_min_size(pos2(rect.left() + 12.0, rect.top() + 10.0), vec2(74.0, 26.0));
+        let exp_resp = click(ui, exp_r, "mini_lyr_exp");
+        let et = hov(ui, &exp_resp);
+        p.rect_filled(exp_r, 13.0, Color32::from_white_alpha((220.0 + 35.0 * et) as u8));
+        txt(&p, exp_r.center(), Align2::CENTER_CENTER, "توسيع", 12.0, Color32::from_rgb(18, 14, 18), 70.0);
+        if exp_resp.clicked() {
+            self.view = View::Lyrics;
+        }
+
+        let Some(list) = ayahs.filter(|v| !v.is_empty()) else {
+            txt(&p, rect.center(), Align2::CENTER_CENTER, "جاري تحميل الآيات...", 13.0, Color32::from_white_alpha(160), w - 32.0);
+            return;
+        };
+
+        let elapsed_ms = (self.audio.elapsed_f32() * 1000.0) as u64;
+        let active_idx = timings
+            .as_ref()
+            .and_then(|ts| {
+                ts.iter()
+                    .find(|t| elapsed_ms >= t.start_ms && elapsed_ms < t.end_ms)
+                    .or_else(|| ts.iter().rev().find(|t| elapsed_ms >= t.start_ms))
+                    .map(|t| t.ayah.saturating_sub(1))
+            })
+            .unwrap_or(0)
+            .min(list.len().saturating_sub(1));
+
+        let start = active_idx.saturating_sub(1);
+        let end = (start + 4).min(list.len());
+        let text_w = w - 32.0;
+        let mut y = rect.top() + 48.0;
+        let bottom_limit = rect.bottom() - 14.0;
+
+        for idx in start..end {
+            if y + 22.0 > bottom_limit {
+                break;
+            }
+            let item = &list[idx];
+            let is_active = idx == active_idx;
+            let is_past = idx < active_idx;
+            let size = if is_active { 16.5 } else { 15.0 };
+            let lines = wrap_lines(&p, &item.text, size, text_w, true);
+            let max_lines = if is_active { 3 } else { 2 };
+            let shown = lines.len().min(max_lines);
+            let lh = if is_active { 24.0 } else { 21.0 };
+            let block_h = shown as f32 * lh;
+            let row_r = Rect::from_min_size(pos2(rect.left() + 12.0, y), vec2(w - 24.0, block_h));
+            let rresp = click(ui, row_r, ("m_ayah", num, item.number));
+            let rt = hov(ui, &rresp);
+
+            let base_col = if is_active {
+                Color32::WHITE
+            } else if is_past {
+                Color32::from_rgba_unmultiplied(255, 255, 255, 130)
+            } else {
+                Color32::from_rgba_unmultiplied(245, 215, 224, 110)
+            };
+            let col = mix(base_col, Color32::WHITE, rt * 0.7);
+            for (li, line) in lines.iter().take(shown).enumerate() {
+                if y + lh > bottom_limit + 4.0 {
+                    break;
+                }
+                let tr = txt(&p, pos2(rect.right() - 16.0, y + lh * 0.5), Align2::RIGHT_CENTER, line, size, col, text_w + 4.0);
+                if rt > 0.2 {
+                    p.line_segment([pos2(tr.left(), tr.bottom() + 1.0), pos2(tr.right(), tr.bottom() + 1.0)], Stroke::new(1.0_f32, col.gamma_multiply(0.6 * rt)));
+                }
+                if li + 1 == shown && lines.len() > shown {
+                    // subtle ellipsis handled by max_lines
+                }
+                y += lh;
+            }
+            if rresp.clicked() {
+                if let Some(ts) = timings.as_ref() {
+                    if let Some(tm) = ts.iter().find(|x| x.ayah == item.number) {
+                        self.audio.seek_secs(tm.start_ms as f32 / 1000.0);
+                        self.last_active_ayah = item.number;
                     }
                 }
-            });
+            }
+            y += 10.0;
+        }
     }
 
     fn player_bar(&mut self, ctx: &egui::Context) {
@@ -1991,128 +2115,167 @@ impl AdQuranApp {
         let timings = self.timing_cache.lock().ok().and_then(|m| m.get(&(rec.id, num)).cloned());
         let has_sync = timings.as_ref().map(|t| !t.is_empty()).unwrap_or(false);
 
-        let sub = if has_sync {
-            format!("{} · متزامن مع التلاوة — اضغط على أي آية للانتقال إليها", rec.name)
-        } else {
-            format!("{} · التفسير الميسر والترجمة المعتمدة", rec.name)
-        };
-        self.title_row(ui, &format!("سورة {}", SURAHS[num - 1]), &sub);
-
-        // Mode switcher chips
-        let w = ui.available_width();
-        ui.allocate_ui_with_layout(vec2(w, 38.0), Layout::right_to_left(Align::Center), |ui| {
-            ui.spacing_mut().item_spacing.x = 10.0;
-            for (lbl, mode) in [
-                ("التفسير الميسر", LyricsMode::Tafsir),
-                ("الترجمة الإنجليزية", LyricsMode::English),
-                ("الاثنين معاً", LyricsMode::Both),
-                ("الآيات فقط", LyricsMode::AyahOnly),
-            ] {
-                if chip(ui, lbl, self.lyrics_mode == mode).clicked() {
-                    self.lyrics_mode = mode;
-                }
+        // Minimal Spotify-style top bar inside the immersive canvas
+        let avail_w = ui.available_width();
+        let (hdr, _) = ui.allocate_exact_size(vec2(avail_w, 54.0), Sense::hover());
+        let hp = ui.painter().clone();
+        let surah_lbl = format!("سورة {}  ·  {}", SURAHS[num - 1], rec.name);
+        txt(&hp, pos2(hdr.right(), hdr.center().y), Align2::RIGHT_CENTER, &surah_lbl, 16.0, Color32::from_white_alpha(220), avail_w * 0.45);
+        let (back_r, _) = pill_abs(ui, hdr.left() + 88.0, hdr.center().y, "إغلاق", false, false);
+        if back_r.clicked() {
+            self.view = View::Home;
+        }
+        // Subtle mode pills
+        let mut mx = hdr.left() + 196.0;
+        for (lbl, mode) in [
+            ("الآيات فقط", LyricsMode::AyahOnly),
+            ("التفسير الميسر", LyricsMode::Tafsir),
+            ("الترجمة", LyricsMode::English),
+            ("الكل", LyricsMode::Both),
+        ] {
+            let active = self.lyrics_mode == mode;
+            let (mr, _) = pill_abs(ui, mx, hdr.center().y, lbl, active, false);
+            if mr.clicked() {
+                self.lyrics_mode = mode;
             }
-        });
-        ui.add_space(14.0);
+            mx += 116.0;
+        }
+
+        ui.add_space(24.0);
 
         let Some(list) = ayahs else {
-            let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 90.0), Sense::hover());
-            txt(&ui.painter().clone(), rect.center(), Align2::CENTER_CENTER, "جاري تحميل الآيات والتفسير الميسر...", 15.0, MUTED, rect.width());
+            let (rect, _) = ui.allocate_exact_size(vec2(avail_w, 160.0), Sense::hover());
+            txt(&ui.painter().clone(), rect.center(), Align2::CENTER_CENTER, "جاري تحميل الآيات...", 20.0, Color32::from_white_alpha(180), avail_w);
             ctx.request_repaint_after(std::time::Duration::from_millis(250));
             return;
         };
         if list.is_empty() {
-            let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 90.0), Sense::hover());
-            txt(&ui.painter().clone(), rect.center(), Align2::CENTER_CENTER, "تعذر تحميل الآيات، تأكد من الاتصال بالإنترنت.", 15.0, MUTED, rect.width());
+            let (rect, _) = ui.allocate_exact_size(vec2(avail_w, 160.0), Sense::hover());
+            txt(&ui.painter().clone(), rect.center(), Align2::CENTER_CENTER, "تعذر تحميل الآيات، تأكد من الاتصال بالإنترنت.", 18.0, Color32::from_white_alpha(180), avail_w);
             return;
         }
 
         let elapsed_ms = (self.audio.elapsed_f32() * 1000.0) as u64;
-        let active_ayah = timings.as_ref().and_then(|ts| {
-            ts.iter()
-                .find(|t| elapsed_ms >= t.start_ms && elapsed_ms < t.end_ms)
-                .or_else(|| ts.iter().rev().find(|t| elapsed_ms >= t.start_ms))
-                .map(|t| t.ayah)
-        }).unwrap_or(0);
+        let active_ayah = if has_sync {
+            timings
+                .as_ref()
+                .and_then(|ts| {
+                    ts.iter()
+                        .find(|t| elapsed_ms >= t.start_ms && elapsed_ms < t.end_ms)
+                        .or_else(|| ts.iter().rev().find(|t| elapsed_ms >= t.start_ms))
+                        .map(|t| t.ayah)
+                })
+                .unwrap_or(1)
+        } else {
+            0
+        };
 
         let scroll_now = active_ayah > 0 && active_ayah != self.last_active_ayah;
         if scroll_now {
             self.last_active_ayah = active_ayah;
         }
 
-        let card_w = ui.available_width();
-        let text_w = (card_w - 86.0).max(180.0);
+        // Focused centered reading column (borderless, pure typography like Spotify Fullscreen Lyrics)
+        let col_w = (avail_w - 60.0).clamp(360.0, 840.0);
+        let col_pad = ((avail_w - col_w) * 0.5).max(0.0);
         let p_measure = ui.painter().clone();
 
+        ui.add_space(24.0);
+
+        // Standalone centered Basmalah header for every Surah except Al-Fatihah (1) and At-Tawbah (9)
+        if num != 1 && num != 9 {
+            let (br, _) = ui.allocate_exact_size(vec2(avail_w, 56.0), Sense::hover());
+            txt(
+                &ui.painter().clone(),
+                br.center(),
+                Align2::CENTER_CENTER,
+                "بسم الله الرحمن الرحيم",
+                26.0,
+                Color32::from_rgba_unmultiplied(255, 224, 228, 225),
+                col_w,
+            );
+            ui.add_space(18.0);
+        } else {
+            ui.add_space(16.0);
+        }
+
         for item in &list {
-            let is_active = active_ayah == item.number;
-            let ayah_size = if is_active { 23.0 } else { 19.5 };
-            let ayah_lines = wrap_lines(&p_measure, &item.text, ayah_size, text_w, true);
+            let is_active = active_ayah == item.number || (!has_sync && item.number == 1);
+            let is_past = active_ayah > 0 && item.number < active_ayah;
+
+            let ayah_size = if is_active { 34.0 } else { 30.0 };
+            let ayah_lh = if is_active { 54.0 } else { 48.0 };
+            let display_text = format!("{}  ({})", item.text, item.number);
+            let ayah_lines = wrap_lines(&p_measure, &display_text, ayah_size, col_w, true);
+
             let show_tafsir = matches!(self.lyrics_mode, LyricsMode::Tafsir | LyricsMode::Both) && !item.tafsir.is_empty();
             let show_en = matches!(self.lyrics_mode, LyricsMode::English | LyricsMode::Both) && !item.en.is_empty();
-            let tafsir_lines = if show_tafsir { wrap_lines(&p_measure, &item.tafsir, 13.5, text_w, true) } else { vec![] };
-            let en_lines = if show_en { wrap_lines(&p_measure, &item.en, 13.0, text_w, false) } else { vec![] };
+            let tafsir_lines = if show_tafsir { wrap_lines(&p_measure, &item.tafsir, 15.5, col_w, true) } else { vec![] };
+            let en_lines = if show_en { wrap_lines(&p_measure, &item.en, 14.5, col_w, false) } else { vec![] };
 
-            let ayah_lh = if is_active { 36.0 } else { 31.0 };
-            let mut h = 28.0 + ayah_lines.len().max(1) as f32 * ayah_lh;
+            let mut h = ayah_lines.len().max(1) as f32 * ayah_lh + 8.0;
             if !tafsir_lines.is_empty() {
-                h += 10.0 + tafsir_lines.len() as f32 * 22.0;
+                h += 8.0 + tafsir_lines.len() as f32 * 25.0;
             }
             if !en_lines.is_empty() {
-                h += 10.0 + en_lines.len() as f32 * 20.0;
+                h += 8.0 + en_lines.len() as f32 * 22.0;
             }
 
-            let (rect, _) = ui.allocate_exact_size(vec2(card_w, h), Sense::hover());
-            let resp = click(ui, rect, ("ayah", num, item.number));
+            let (full_row, _) = ui.allocate_exact_size(vec2(avail_w, h), Sense::hover());
+            let col_rect = Rect::from_min_size(pos2(full_row.left() + col_pad, full_row.top()), vec2(col_w, h));
+            let resp = click(ui, col_rect, ("ayah", num, item.number));
             let t = hov(ui, &resp);
 
             if scroll_now && is_active {
-                ui.scroll_to_rect(rect, Some(Align::Center));
+                ui.scroll_to_rect(col_rect, Some(Align::Center));
             }
 
-            if ui.is_rect_visible(rect) {
+            if ui.is_rect_visible(full_row) {
                 let p = ui.painter().clone();
-                let bg = if is_active {
-                    GOLD.gamma_multiply(0.16)
+                let base_col = if is_active {
+                    Color32::WHITE
+                } else if is_past {
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 135)
                 } else {
-                    mix(CARD, CARD_HI, t * 0.6)
+                    Color32::from_rgba_unmultiplied(245, 215, 224, 98)
                 };
-                p.rect_filled(rect, 18.0, bg);
-                p.rect_stroke(
-                    rect,
-                    18.0,
-                    Stroke::new(
-                        if is_active { 1.5_f32 } else { 1.0_f32 },
-                        if is_active { GOLD.gamma_multiply(0.85) } else { Color32::from_white_alpha(12) },
-                    ),
-                );
-                // Ayah number badge on the far right
-                let bc = pos2(rect.right() - 32.0, rect.top() + 30.0);
-                p.circle_filled(bc, 16.0, if is_active { GOLD } else { Color32::from_white_alpha(18) });
-                txt(&p, bc, Align2::CENTER_CENTER, &item.number.to_string(), 12.5, if is_active { INK } else { MUTED }, 30.0);
+                let acol = mix(base_col, Color32::WHITE, t * 0.85);
+                let rx = col_rect.right();
+                let mut y = col_rect.top();
 
-                let rx = rect.right() - 60.0;
-                let mut y = rect.top() + 18.0;
-                let acol = if is_active { TEXT } else { Color32::from_rgb(218, 218, 224) };
                 for line in &ayah_lines {
-                    txt(&p, pos2(rx, y + ayah_lh * 0.45), Align2::RIGHT_CENTER, line, ayah_size, acol, text_w + 10.0);
+                    let tr = txt(&p, pos2(rx, y + ayah_lh * 0.48), Align2::RIGHT_CENTER, line, ayah_size, acol, col_w + 12.0);
+                    if t > 0.15 {
+                        p.line_segment(
+                            [pos2(tr.left(), tr.bottom() + 2.0), pos2(tr.right(), tr.bottom() + 2.0)],
+                            Stroke::new(1.5_f32, Color32::from_white_alpha((120.0 * t) as u8)),
+                        );
+                    }
                     y += ayah_lh;
                 }
                 if !tafsir_lines.is_empty() {
                     y += 8.0;
-                    let tcol = if is_active { Color32::from_rgb(220, 220, 228) } else { MUTED };
+                    let tcol = if is_active {
+                        Color32::from_rgba_unmultiplied(255, 232, 236, 205)
+                    } else {
+                        Color32::from_rgba_unmultiplied(235, 205, 214, 115)
+                    };
                     for line in &tafsir_lines {
-                        txt(&p, pos2(rx, y + 10.0), Align2::RIGHT_CENTER, line, 13.5, tcol, text_w + 10.0);
-                        y += 22.0;
+                        txt(&p, pos2(rx, y + 11.0), Align2::RIGHT_CENTER, line, 15.5, tcol, col_w + 12.0);
+                        y += 25.0;
                     }
                 }
                 if !en_lines.is_empty() {
                     y += 8.0;
-                    let ecol = if is_active { GOLD_HI } else { MUTED };
+                    let ecol = if is_active {
+                        Color32::from_rgba_unmultiplied(255, 196, 204, 215)
+                    } else {
+                        Color32::from_rgba_unmultiplied(220, 190, 200, 105)
+                    };
                     for line in &en_lines {
-                        let g = p.layout_no_wrap(line.clone(), FontId::proportional(13.0), ecol);
-                        p.galley(pos2(rect.left() + 24.0, y), g, ecol);
-                        y += 20.0;
+                        let g = p.layout_no_wrap(line.clone(), FontId::proportional(14.5), ecol);
+                        p.galley(pos2(col_rect.left(), y), g, ecol);
+                        y += 22.0;
                     }
                 }
             }
@@ -2125,8 +2288,10 @@ impl AdQuranApp {
                     }
                 }
             }
-            ui.add_space(10.0);
+            ui.add_space(22.0);
         }
+
+        ui.add_space(120.0);
     }
 
     fn ui_azkar(&mut self, ui: &mut egui::Ui) {
