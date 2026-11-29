@@ -35,6 +35,7 @@ use data::{
 
 const FONT_BYTES: &[u8] = include_bytes!("ui/font.ttf");
 const LOGO_SVG: &[u8] = include_bytes!("../quran-logo.svg");
+const GEOMETRIC_PATTERN: &[u8] = include_bytes!("ui/geometric-pattern.png");
 
 // ───────────────────────────── Palette ─────────────────────────────
 const BG: Color32 = Color32::from_rgb(9, 9, 11);
@@ -218,6 +219,31 @@ fn star8(p: &Painter, c: Pos2, s: f32, stroke: Stroke) {
         vec![pos2(c.x, c.y - d), pos2(c.x + d, c.y), pos2(c.x, c.y + d), pos2(c.x - d, c.y)],
         stroke,
     ));
+}
+
+fn paint_geometric_pattern(painter: &Painter, area: Rect, texture: egui::TextureId) {
+    let height = area.height().min(440.0);
+    let mut mesh = Mesh::with_texture(texture);
+    for (row, alpha) in [5, 3, 2, 1, 0].into_iter().enumerate() {
+        let offset = height * row as f32 / 4.0;
+        let color = Color32::from_rgba_premultiplied(alpha, alpha, alpha, alpha);
+        let y = area.top() + offset;
+        let v = offset / 146.0;
+        mesh.vertices.extend([
+            egui::epaint::Vertex {
+                pos: pos2(area.left(), y),
+                uv: pos2(-area.width() / 252.0, v),
+                color,
+            },
+            egui::epaint::Vertex { pos: pos2(area.right(), y), uv: pos2(0.0, v), color },
+        ]);
+        if row > 0 {
+            let i = (row as u32 - 1) * 2;
+            mesh.add_triangle(i, i + 1, i + 2);
+            mesh.add_triangle(i + 1, i + 3, i + 2);
+        }
+    }
+    painter.add(Shape::mesh(mesh));
 }
 
 fn arc(p: &Painter, c: Pos2, rad: f32, a0: f32, a1: f32, st: Stroke) {
@@ -703,6 +729,7 @@ struct AdQuranApp {
     mushaf: mushaf::MushafRenderer,
     images: ImageStore,
     logo_tex: Option<egui::TextureHandle>,
+    pattern_tex: Option<egui::TextureHandle>,
     now_panel_override: Option<bool>,
     audio: AudioEngine,
     discord: discord::DiscordRpc,
@@ -717,6 +744,7 @@ struct AdQuranApp {
     taskbar_prayer: Option<prayer_taskbar::PrayerTaskbar>,
     #[cfg(windows)]
     tray: Option<tray::Tray>,
+    force_exit: bool,
     prayer_city_buf: String,
     prayer_country_buf: String,
     prayer_location_request: Option<location::LocationRequest>,
@@ -767,6 +795,15 @@ impl AdQuranApp {
             resvg::render(&tree, ts, &mut pixmap.as_mut());
             Some(cc.egui_ctx.load_texture("ad_logo", egui::ColorImage::from_rgba_premultiplied([w as usize, h as usize], pixmap.data()), egui::TextureOptions::LINEAR))
         });
+        let pattern_tex = image::load_from_memory(GEOMETRIC_PATTERN).ok().map(|image| {
+            let rgba = image.into_rgba8();
+            let size = [rgba.width() as usize, rgba.height() as usize];
+            cc.egui_ctx.load_texture(
+                "geometric_pattern",
+                egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw()),
+                egui::TextureOptions::LINEAR_REPEAT,
+            )
+        });
         let settings = load_settings();
         let prayer_city_buf = settings.prayer_city.clone();
         let prayer_country_buf = settings.prayer_country.clone();
@@ -797,6 +834,7 @@ impl AdQuranApp {
             mushaf: mushaf::MushafRenderer::new(),
             images: ImageStore::new(),
             logo_tex,
+            pattern_tex,
             now_panel_override: None,
             audio,
             discord: discord::DiscordRpc::new("1576038189687246965"),
@@ -811,6 +849,7 @@ impl AdQuranApp {
             taskbar_prayer: None,
             #[cfg(windows)]
             tray: None,
+            force_exit: false,
             prayer_city_buf,
             prayer_country_buf,
             prayer_location_request: None,
@@ -1465,9 +1504,17 @@ impl eframe::App for AdQuranApp {
         if let Some(Track::PodcastEp { pod_idx, .. }) = &self.track {
             self.ensure_podcast_loaded(ctx, *pod_idx);
         }
+        if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::Q)) {
+            self.force_exit = true;
+            self.save_current_progress(true);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
         if ctx.input(|input| input.viewport().close_requested()) {
             #[cfg(windows)]
-            if self.settings.close_to_tray && !self.tray.as_ref().is_some_and(tray::Tray::is_exiting) {
+            if self.settings.close_to_tray
+                && !self.force_exit
+                && !self.tray.as_ref().is_some_and(tray::Tray::is_exiting)
+            {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 if self.tray.is_none() {
                     self.tray = tray::Tray::attach(_frame);
@@ -1613,6 +1660,8 @@ impl eframe::App for AdQuranApp {
                 m.add_triangle(0, 1, 2);
                 m.add_triangle(1, 3, 2);
                 p.add(Shape::mesh(m));
+            } else if let Some(pattern) = &self.pattern_tex {
+                paint_geometric_pattern(p, full, pattern.id());
             }
 
             let key = self.view_key();
@@ -1892,7 +1941,37 @@ impl AdQuranApp {
             destination = Some(View::Privacy);
         }
 
-        ui.add_space(6.0);
+        ui.add_space(5.0);
+        let (sep_exit, _) = ui.allocate_exact_size(vec2(248.0, 1.0), Sense::hover());
+        ui.painter().rect_filled(sep_exit, 0.0, Color32::from_white_alpha(20));
+        ui.add_space(5.0);
+
+        if app_menu_row(ui, "خروج نهائي", None, |p, c, col| {
+            let stroke = Stroke::new(1.3_f32, col);
+            // Door frame (open on left for RTL exit arrow)
+            p.add(Shape::line(
+                vec![
+                    c + vec2(-1.0, -6.0),
+                    c + vec2(5.5, -6.0),
+                    c + vec2(5.5, 6.0),
+                    c + vec2(-1.0, 6.0),
+                ],
+                stroke,
+            ));
+            // Arrow pointing left (exit)
+            p.line_segment([c + vec2(2.0, 0.0), c + vec2(-6.0, 0.0)], stroke);
+            p.add(Shape::line(
+                vec![c + vec2(-3.0, -3.0), c + vec2(-6.0, 0.0), c + vec2(-3.0, 3.0)],
+                stroke,
+            ));
+        }) {
+            self.force_exit = true;
+            self.save_current_progress(true);
+            ui.memory_mut(|m| m.close_popup());
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+
+        ui.add_space(5.0);
         let (sep, _) = ui.allocate_exact_size(vec2(248.0, 1.0), Sense::hover());
         ui.painter().rect_filled(sep, 0.0, Color32::from_white_alpha(20));
         ui.add_space(6.0);

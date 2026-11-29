@@ -11,17 +11,18 @@ use windows::Win32::UI::Shell::{
     NIN_SELECT, NOTIFYICONDATAW, NOTIFYICON_VERSION_4,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, IsIconic, LoadIconW, PostMessageW,
-    RegisterWindowMessageW, SetForegroundWindow, ShowWindow, TrackPopupMenu, HICON,
-    IDI_APPLICATION, MF_STRING, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWMINNOACTIVE, TPM_LAYOUTRTL,
-    TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_CLOSE, WM_CONTEXTMENU,
-    WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NCDESTROY, WM_NULL, WM_RBUTTONUP,
+    AppendMenuW, CreatePopupMenu, DestroyMenu, DestroyWindow, GetCursorPos, IsIconic, LoadIconW,
+    PostMessageW, PostQuitMessage, RegisterWindowMessageW, SetForegroundWindow, ShowWindow,
+    TrackPopupMenu, HICON, IDI_APPLICATION, MF_SEPARATOR, MF_STRING, SW_HIDE, SW_RESTORE, SW_SHOW,
+    SW_SHOWMINNOACTIVE, TPM_LAYOUTRTL, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP,
+    WM_CONTEXTMENU, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NCDESTROY, WM_NULL, WM_RBUTTONUP,
 };
 
 const ICON_ID: u32 = 1;
 const SUBCLASS_ID: usize = 1;
 const TRAY_EVENT: u32 = WM_APP + 20;
 const HIDE_WINDOW: u32 = WM_APP + 21;
+const EXIT_WINDOW: u32 = WM_APP + 22;
 const NIN_KEYSELECT: u32 = NIN_SELECT | 1;
 const OPEN: usize = 1;
 const EXIT: usize = 2;
@@ -198,6 +199,7 @@ fn context_menu(hwnd: HWND, wparam: WPARAM, version_4: bool) -> usize {
     };
     unsafe {
         let items = AppendMenuW(menu, MF_STRING, OPEN, w!("فتح AD Quran"))
+            .and_then(|_| AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null()))
             .and_then(|_| AppendMenuW(menu, MF_STRING, EXIT, w!("خروج نهائي")));
         let selection = if items.is_ok() {
             let _ = SetForegroundWindow(hwnd);
@@ -248,6 +250,13 @@ unsafe extern "system" fn window_proc(
             }
         }
         return LRESULT(0);
+    } else if message == EXIT_WINDOW {
+        state.unregister(hwnd);
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+            PostQuitMessage(0);
+        }
+        return LRESULT(0);
     } else if message == state.taskbar_created && message != 0 {
         if state.registered.replace(false) && !state.register(hwnd) {
             // Give the user a taskbar button if Explorer could not restore the tray icon.
@@ -266,10 +275,14 @@ unsafe extern "system" fn window_proc(
                         OPEN => state.restore(hwnd),
                         EXIT => {
                             state.exit_requested.set(true);
-                            if unsafe { PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0)) }
+                            state.unregister(hwnd);
+                            if unsafe { PostMessageW(hwnd, EXIT_WINDOW, WPARAM(0), LPARAM(0)) }
                                 .is_err()
                             {
-                                state.exit_requested.set(false);
+                                unsafe {
+                                    let _ = DestroyWindow(hwnd);
+                                    PostQuitMessage(0);
+                                }
                             }
                         }
                         _ => unsafe {
