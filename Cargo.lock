@@ -110,7 +110,7 @@ dependencies = [
 
 [[package]]
 name = "ad-quran"
-version = "2.5.10"
+version = "2.5.11"
 dependencies = [
  "chrono",
  "chrono-tz",
