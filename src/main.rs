@@ -1245,18 +1245,19 @@ impl AdQuranApp {
         let painter = ui.painter().clone();
         painter.rect_filled(rect, Rounding::same(r), mix(WINE, CARD_HI, 0.4));
 
-        // Deterministic per-surah crop/zoom/flip so the single Haram cover feels unique on every card.
-        const VARIATIONS: [(f32, f32, f32, bool); 8] = [
-            (1.06, 0.00, 0.00, false),
-            (1.22, -0.07, -0.02, true),
-            (1.18, 0.06, 0.04, false),
-            (1.26, -0.05, 0.05, false),
-            (1.15, 0.07, -0.03, true),
-            (1.24, 0.00, 0.06, true),
-            (1.20, -0.06, 0.02, false),
-            (1.14, 0.05, -0.01, true),
+        // Deterministic per-surah crop & zoom so the single Haram cover feels unique on every card.
+        // Note: egui::Image::uv requires u0 < u1 and v0 < v1 (no inverted UVs).
+        const VARIATIONS: [(f32, f32, f32); 8] = [
+            (1.06, 0.00, 0.00),
+            (1.32, -0.11, -0.04),
+            (1.26, 0.10, 0.04),
+            (1.36, -0.08, 0.07),
+            (1.20, 0.11, -0.05),
+            (1.30, 0.02, 0.08),
+            (1.24, -0.10, 0.03),
+            (1.16, 0.07, -0.02),
         ];
-        let (zoom, pan_x, pan_y, flip_x) = VARIATIONS[num % VARIATIONS.len()];
+        let (zoom, pan_x, pan_y) = VARIATIONS[num % VARIATIONS.len()];
 
         if let Some((tid, size)) = self.images.get(&ctx, data::SURAH_COVER).map(|t| (t.id(), t.size_vec2())) {
             let ta = rect.width() / rect.height();
@@ -1277,11 +1278,7 @@ impl AdQuranApp {
             u1 = uc + uw * 0.5;
             v0 = vc - vh * 0.5;
             v1 = vc + vh * 0.5;
-            let uv = if flip_x {
-                Rect::from_min_max(pos2(u1, v0), pos2(u0, v1))
-            } else {
-                Rect::from_min_max(pos2(u0, v0), pos2(u1, v1))
-            };
+            let uv = Rect::from_min_max(pos2(u0, v0), pos2(u1, v1));
             let img_tint = tint
                 .map(|c| mix(Color32::WHITE, c, 0.24))
                 .unwrap_or(Color32::WHITE);
@@ -1293,10 +1290,11 @@ impl AdQuranApp {
         }
 
         if let Some(tint) = tint {
+            let mirror_grad = num % 2 == 1;
             rounded_grad(&painter, rect, r, |point| {
                 let fy = ((point.y - rect.top()) / rect.height()).clamp(0.0, 1.0);
                 let fx = ((point.x - rect.left()) / rect.width()).clamp(0.0, 1.0);
-                let diag = if flip_x { (1.0 - fy) * 0.7 + fx * 0.3 } else { (1.0 - fy) * 0.7 + (1.0 - fx) * 0.3 };
+                let diag = if mirror_grad { (1.0 - fy) * 0.7 + fx * 0.3 } else { (1.0 - fy) * 0.7 + (1.0 - fx) * 0.3 };
                 tint.gamma_multiply(0.08 + diag * 0.30)
             });
         }
