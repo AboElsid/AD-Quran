@@ -30,7 +30,7 @@ mod native {
         ShowWindow, CREATESTRUCTW, GWLP_USERDATA, GWL_EXSTYLE, GW_HWNDPREV, HCURSOR, HMENU,
         HWND_TOP, HWND_TOPMOST, IDC_ARROW, IDC_HAND, LWA_ALPHA, MA_NOACTIVATE, MSG,
         SET_WINDOW_POS_FLAGS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE,
-        SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, WA_INACTIVE, WM_ACTIVATE, WM_APP,
+        SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, WA_INACTIVE, WM_ACTIVATE, WM_APP,
         WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE,
         WM_NCCREATE, WM_NCDESTROY, WM_PAINT, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
         WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
@@ -194,6 +194,7 @@ mod native {
         offset: Arc<AtomicU16>,
         text: RefCell<Option<TileText>>,
         flyout: Cell<usize>,
+        flyout_shown_at: Cell<Option<Instant>>,
         flyout_hidden_at: Cell<Option<Instant>>,
     }
 
@@ -218,6 +219,7 @@ mod native {
                 offset: offset.clone(),
                 text: RefCell::new(None),
                 flyout: Cell::new(0),
+                flyout_shown_at: Cell::new(None),
                 flyout_hidden_at: Cell::new(None),
             };
             let (ready, initialized) = mpsc::sync_channel(1);
@@ -414,14 +416,22 @@ mod native {
         let y = (tile_rect.top - fh - gap).max(work.top + gap);
 
         unsafe {
-            let _ = SetWindowPos(flyout, HWND_TOPMOST, x, y, fw, fh, SWP_SHOWWINDOW);
+            state.flyout_shown_at.set(Some(Instant::now()));
+            let _ = SetWindowPos(
+                flyout,
+                HWND_TOPMOST,
+                x,
+                y,
+                fw,
+                fh,
+                SWP_SHOWWINDOW | SWP_NOACTIVATE,
+            );
             let rad = (14.0 * scale).round() as i32;
             let region = CreateRoundRectRgn(0, 0, fw + 1, fh + 1, rad, rad);
             if !region.0.is_null() && SetWindowRgn(flyout, region, true) == 0 {
                 let _ = DeleteObject(region);
             }
             let _ = InvalidateRect(flyout, None, false);
-            let _ = ShowWindow(flyout, SW_SHOW);
             let _ = SetForegroundWindow(flyout);
         }
     }
@@ -647,6 +657,11 @@ mod native {
         };
         match message {
             WM_ACTIVATE if (wparam.0 & 0xffff) == WA_INACTIVE as usize => {
+                if let Some(shown_at) = state.flyout_shown_at.get() {
+                    if shown_at.elapsed().as_millis() < 280 {
+                        return LRESULT(0);
+                    }
+                }
                 let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
                 state.flyout_hidden_at.set(Some(Instant::now()));
                 LRESULT(0)
@@ -890,6 +905,7 @@ mod native {
                 offset: Arc::new(AtomicU16::new(0)),
                 text: RefCell::new(None),
                 flyout: Cell::new(0),
+                flyout_shown_at: Cell::new(None),
                 flyout_hidden_at: Cell::new(None),
             };
             // Create the native window without its timer so it remains hidden during the test.
