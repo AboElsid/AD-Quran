@@ -1,11 +1,10 @@
 #[cfg(windows)]
 mod native {
-    use std::cell::{Cell, RefCell};
+    use std::cell::RefCell;
     use std::ffi::c_void;
     use std::sync::atomic::{AtomicU16, Ordering};
     use std::sync::{mpsc, Arc};
     use std::thread::{self, JoinHandle};
-    use std::time::Instant;
 
     use windows::core::{w, Error, HRESULT, PCWSTR};
     use windows::Win32::Foundation::{
@@ -13,11 +12,11 @@ mod native {
         WPARAM,
     };
     use windows::Win32::Graphics::Gdi::{
-        BeginPaint, CreateFontW, CreatePen, CreateRoundRectRgn, CreateSolidBrush, DeleteObject,
-        DrawTextW, EndPaint, FillRect, GetMonitorInfoW, InvalidateRect, MonitorFromWindow,
-        RoundRect, SelectObject, SetBkMode, SetTextColor, SetWindowRgn, CLEARTYPE_QUALITY,
-        DEFAULT_CHARSET, DT_CENTER, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_RTLREADING, DT_SINGLELINE,
-        DT_VCENTER, HDC, MONITORINFO, MONITOR_DEFAULTTONEAREST, PAINTSTRUCT, PS_SOLID, TRANSPARENT,
+        BeginPaint, CreateFontW, CreateRoundRectRgn, CreateSolidBrush, DeleteObject, DrawTextW,
+        EndPaint, FillRect, GetMonitorInfoW, InvalidateRect, MonitorFromWindow, SelectObject,
+        SetBkMode, SetTextColor, SetWindowRgn, CLEARTYPE_QUALITY, DEFAULT_CHARSET, DT_CENTER,
+        DT_NOPREFIX, DT_RTLREADING, DT_SINGLELINE, DT_VCENTER, HDC, MONITORINFO,
+        MONITOR_DEFAULTTONEAREST, PAINTSTRUCT, TRANSPARENT,
     };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::HiDpi::GetDpiForWindow;
@@ -25,29 +24,24 @@ mod native {
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowExW,
         FindWindowW, GetClientRect, GetMessageW, GetParent, GetWindow, GetWindowLongPtrW,
         GetWindowRect, GetWindowThreadProcessId, IsWindowVisible, KillTimer, LoadCursorW,
-        PostMessageW, PostQuitMessage, RegisterClassW, SetForegroundWindow,
-        SetLayeredWindowAttributes, SetParent, SetTimer, SetWindowLongPtrW, SetWindowPos,
-        ShowWindow, CREATESTRUCTW, GWLP_USERDATA, GWL_EXSTYLE, GW_HWNDPREV, HCURSOR, HMENU,
-        HWND_TOP, HWND_TOPMOST, IDC_ARROW, IDC_HAND, LWA_ALPHA, MA_NOACTIVATE, MSG,
-        SET_WINDOW_POS_FLAGS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE,
-        SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, WA_INACTIVE, WM_ACTIVATE, WM_APP,
-        WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE,
-        WM_NCCREATE, WM_NCDESTROY, WM_PAINT, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-        WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+        PostMessageW, PostQuitMessage, RegisterClassW, SetLayeredWindowAttributes, SetParent,
+        SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, CREATESTRUCTW, GWLP_USERDATA,
+        GWL_EXSTYLE, GW_HWNDPREV, HCURSOR, HMENU, HTTRANSPARENT, HWND_TOP, HWND_TOPMOST,
+        IDC_ARROW, LWA_ALPHA, MA_NOACTIVATE, MSG, SET_WINDOW_POS_FLAGS, SWP_NOACTIVATE,
+        SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, WM_APP,
+        WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_MOUSEACTIVATE, WM_NCCREATE, WM_NCDESTROY,
+        WM_NCHITTEST, WM_PAINT, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+        WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
     };
 
     use crate::prayer::PrayerDisplay;
 
     const WIDTH: f32 = 116.0;
     const HEIGHT: f32 = 36.0;
-    const FLYOUT_WIDTH: f32 = 286.0;
-    const FLYOUT_HEIGHT: f32 = 326.0;
     const CLASS: PCWSTR = w!("ADQuranPrayerTaskbar");
-    const FLYOUT_CLASS: PCWSTR = w!("ADQuranPrayerFlyout");
     const TIMER_ID: usize = 1;
     const TIMER_MS: u32 = 250;
     const WM_REFRESH: u32 = WM_APP + 1;
-    const VK_ESCAPE: usize = 0x1B;
 
     fn window_rect(hwnd: HWND) -> Option<RECT> {
         let mut rect = RECT::default();
@@ -193,16 +187,6 @@ mod native {
         display: PrayerDisplay,
         offset: Arc<AtomicU16>,
         text: RefCell<Option<TileText>>,
-        flyout: Cell<usize>,
-        flyout_shown_at: Cell<Option<Instant>>,
-        flyout_hidden_at: Cell<Option<Instant>>,
-    }
-
-    impl WindowState {
-        fn flyout_hwnd(&self) -> Option<HWND> {
-            let raw = self.flyout.get();
-            (raw != 0).then_some(HWND(raw as *mut c_void))
-        }
     }
 
     pub struct PrayerTaskbar {
@@ -218,9 +202,6 @@ mod native {
                 display,
                 offset: offset.clone(),
                 text: RefCell::new(None),
-                flyout: Cell::new(0),
-                flyout_shown_at: Cell::new(None),
-                flyout_hidden_at: Cell::new(None),
             };
             let (ready, initialized) = mpsc::sync_channel(1);
             let worker = thread::Builder::new()
@@ -287,9 +268,7 @@ mod native {
 
     fn create_window(state: &WindowState) -> windows::core::Result<HWND> {
         let instance = HINSTANCE(unsafe { GetModuleHandleW(PCWSTR::null()) }?.0);
-        let cursor = unsafe { LoadCursorW(HINSTANCE::default(), IDC_HAND) }
-            .or_else(|_| unsafe { LoadCursorW(HINSTANCE::default(), IDC_ARROW) })
-            .unwrap_or(HCURSOR::default());
+        let cursor = unsafe { LoadCursorW(HINSTANCE::default(), IDC_ARROW) }.unwrap_or(HCURSOR::default());
         let class = WNDCLASSW {
             lpfnWndProc: Some(window_proc),
             hInstance: instance,
@@ -305,7 +284,10 @@ mod native {
         }
         let hwnd = unsafe {
             CreateWindowExW(
-                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED,
+                WS_EX_TOOLWINDOW
+                    | WS_EX_NOACTIVATE
+                    | WS_EX_TRANSPARENT
+                    | WS_EX_LAYERED,
                 CLASS,
                 w!("مواقيت الصلاة · AD Quran"),
                 WS_POPUP,
@@ -324,116 +306,6 @@ mod native {
         // this also enables DWM composition above Windows 11's XAML taskbar when parented to Shell_TrayWnd.
         let _ = unsafe { SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA) };
         Ok(hwnd)
-    }
-
-    fn ensure_flyout(state: &WindowState) -> Option<HWND> {
-        if let Some(existing) = state.flyout_hwnd() {
-            return Some(existing);
-        }
-        let instance = HINSTANCE(unsafe { GetModuleHandleW(PCWSTR::null()) }.ok()?.0);
-        let cursor = unsafe { LoadCursorW(HINSTANCE::default(), IDC_ARROW) }.unwrap_or(HCURSOR::default());
-        let class = WNDCLASSW {
-            lpfnWndProc: Some(flyout_proc),
-            hInstance: instance,
-            hCursor: cursor,
-            lpszClassName: FLYOUT_CLASS,
-            ..Default::default()
-        };
-        if unsafe { RegisterClassW(&class) } == 0 {
-            let error = Error::from_win32();
-            if error.code() != HRESULT::from_win32(ERROR_CLASS_ALREADY_EXISTS.0) {
-                return None;
-            }
-        }
-        let flyout = unsafe {
-            CreateWindowExW(
-                WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
-                FLYOUT_CLASS,
-                w!("مواقيت الصلاة · AD Quran"),
-                WS_POPUP,
-                0,
-                0,
-                0,
-                0,
-                HWND::default(),
-                HMENU::default(),
-                instance,
-                Some((state as *const WindowState).cast::<c_void>()),
-            )
-        }
-        .ok()?;
-        state.flyout.set(flyout.0 as usize);
-        Some(flyout)
-    }
-
-    fn toggle_flyout(tile_hwnd: HWND, state: &WindowState) {
-        if let Some(existing) = state.flyout_hwnd() {
-            if unsafe { IsWindowVisible(existing) }.as_bool() {
-                let _ = unsafe { ShowWindow(existing, SW_HIDE) };
-                state.flyout_hidden_at.set(Some(Instant::now()));
-                return;
-            }
-        }
-        if let Some(hidden_at) = state.flyout_hidden_at.get() {
-            if hidden_at.elapsed().as_millis() < 220 {
-                return;
-            }
-        }
-        let Some(flyout) = ensure_flyout(state) else {
-            return;
-        };
-        let Some(tile_rect) = window_rect(tile_hwnd) else {
-            return;
-        };
-        let dpi = unsafe { GetDpiForWindow(tile_hwnd) }.max(96) as f32;
-        let scale = dpi / 96.0;
-        let fw = (FLYOUT_WIDTH * scale).round() as i32;
-        let fh = (FLYOUT_HEIGHT * scale).round() as i32;
-        let gap = (10.0 * scale).round() as i32;
-
-        let mut monitor = MONITORINFO {
-            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-            ..Default::default()
-        };
-        let work = unsafe {
-            let hmon = MonitorFromWindow(tile_hwnd, MONITOR_DEFAULTTONEAREST);
-            if GetMonitorInfoW(hmon, &mut monitor).as_bool() {
-                monitor.rcWork
-            } else {
-                RECT {
-                    left: 0,
-                    top: 0,
-                    right: tile_rect.right + 400,
-                    bottom: tile_rect.top,
-                }
-            }
-        };
-
-        let tile_cx = (tile_rect.left + tile_rect.right) / 2;
-        let x = (tile_cx - fw / 2)
-            .min(work.right - fw - gap)
-            .max(work.left + gap);
-        let y = (tile_rect.top - fh - gap).max(work.top + gap);
-
-        unsafe {
-            state.flyout_shown_at.set(Some(Instant::now()));
-            let _ = SetWindowPos(
-                flyout,
-                HWND_TOPMOST,
-                x,
-                y,
-                fw,
-                fh,
-                SWP_SHOWWINDOW | SWP_NOACTIVATE,
-            );
-            let rad = (14.0 * scale).round() as i32;
-            let region = CreateRoundRectRgn(0, 0, fw + 1, fh + 1, rad, rad);
-            if !region.0.is_null() && SetWindowRgn(flyout, region, true) == 0 {
-                let _ = DeleteObject(region);
-            }
-            let _ = InvalidateRect(flyout, None, false);
-            let _ = SetForegroundWindow(flyout);
-        }
     }
 
     unsafe extern "system" fn window_proc(
@@ -456,26 +328,13 @@ mod native {
             WM_TIMER if wparam.0 == TIMER_ID => {
                 state.display.tick();
                 refresh_window(hwnd, state);
-                if let Some(flyout) = state.flyout_hwnd() {
-                    if unsafe { IsWindowVisible(flyout) }.as_bool() {
-                        let _ = unsafe { InvalidateRect(flyout, None, false) };
-                    }
-                }
                 LRESULT(0)
             }
             WM_REFRESH => {
                 refresh_window(hwnd, state);
                 LRESULT(0)
             }
-            WM_LBUTTONUP => {
-                toggle_flyout(hwnd, state);
-                LRESULT(0)
-            }
             WM_DESTROY => {
-                let raw = state.flyout.replace(0);
-                if raw != 0 {
-                    let _ = unsafe { DestroyWindow(HWND(raw as *mut c_void)) };
-                }
                 unsafe { PostQuitMessage(0) };
                 LRESULT(0)
             }
@@ -484,6 +343,7 @@ mod native {
                 LRESULT(0)
             }
             WM_ERASEBKGND => LRESULT(1),
+            WM_NCHITTEST => LRESULT(HTTRANSPARENT as isize),
             WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
             WM_NCDESTROY => unsafe {
                 let _ = KillTimer(hwnd, TIMER_ID);
@@ -521,12 +381,11 @@ mod native {
             let Some(bar_rect) = window_rect(bar) else {
                 return;
             };
-            let sibling_above = unsafe { GetWindow(hwnd, GW_HWNDPREV) }.is_ok();
             (
                 HWND_TOP,
                 rect.left - bar_rect.left,
                 rect.top - bar_rect.top,
-                !visible || sibling_above,
+                !visible,
             )
         } else {
             let style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) };
@@ -640,196 +499,6 @@ mod native {
         }
     }
 
-    unsafe extern "system" fn flyout_proc(
-        hwnd: HWND,
-        message: u32,
-        wparam: WPARAM,
-        lparam: LPARAM,
-    ) -> LRESULT {
-        if message == WM_NCCREATE {
-            let creation = unsafe { &*(lparam.0 as *const CREATESTRUCTW) };
-            unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, creation.lpCreateParams as isize) };
-            return LRESULT(1);
-        }
-        let state_ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const WindowState;
-        let Some(state) = (unsafe { state_ptr.as_ref() }) else {
-            return unsafe { DefWindowProcW(hwnd, message, wparam, lparam) };
-        };
-        match message {
-            WM_ACTIVATE if (wparam.0 & 0xffff) == WA_INACTIVE as usize => {
-                if let Some(shown_at) = state.flyout_shown_at.get() {
-                    if shown_at.elapsed().as_millis() < 280 {
-                        return LRESULT(0);
-                    }
-                }
-                let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
-                state.flyout_hidden_at.set(Some(Instant::now()));
-                LRESULT(0)
-            }
-            WM_KEYDOWN if wparam.0 == VK_ESCAPE => {
-                let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
-                state.flyout_hidden_at.set(Some(Instant::now()));
-                LRESULT(0)
-            }
-            WM_PAINT => {
-                paint_flyout(hwnd, state);
-                LRESULT(0)
-            }
-            WM_ERASEBKGND => LRESULT(1),
-            WM_NCDESTROY => unsafe {
-                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-                DefWindowProcW(hwnd, message, wparam, lparam)
-            },
-            _ => unsafe { DefWindowProcW(hwnd, message, wparam, lparam) },
-        }
-    }
-
-    fn paint_flyout(hwnd: HWND, state: &WindowState) {
-        let mut paint = PAINTSTRUCT::default();
-        unsafe {
-            let dc = BeginPaint(hwnd, &mut paint);
-            let mut bounds = RECT::default();
-            if !dc.0.is_null() && GetClientRect(hwnd, &mut bounds).is_ok() {
-                let w = bounds.right;
-                let h = bounds.bottom;
-                let scale = (h as f32 / FLYOUT_HEIGHT).max(0.75);
-                let s = |v: f32| (v * scale).round() as i32;
-
-                // Dark AD-Quran card surface + crisp subtle border
-                let bg = CreateSolidBrush(COLORREF(0x001b171b));
-                FillRect(dc, &bounds, bg);
-                let _ = DeleteObject(bg);
-
-                let border_pen = CreatePen(PS_SOLID, 1, COLORREF(0x00342d34));
-                let old_pen = SelectObject(dc, border_pen);
-                let null_brush = CreateSolidBrush(COLORREF(0x001b171b));
-                let old_brush = SelectObject(dc, null_brush);
-                let _ = RoundRect(dc, 0, 0, w, h, s(14.0), s(14.0));
-                SelectObject(dc, old_brush);
-                SelectObject(dc, old_pen);
-                let _ = DeleteObject(null_brush);
-                let _ = DeleteObject(border_pen);
-
-                SetBkMode(dc, TRANSPARENT);
-                let mk_font = |px: f32, weight: i32| {
-                    CreateFontW(
-                        -s(px).max(1),
-                        0,
-                        0,
-                        0,
-                        weight,
-                        0,
-                        0,
-                        0,
-                        DEFAULT_CHARSET.0 as u32,
-                        0,
-                        0,
-                        CLEARTYPE_QUALITY.0 as u32,
-                        0,
-                        w!("Segoe UI"),
-                    )
-                };
-                let f_title = mk_font(16.0, 700);
-                let f_sub = mk_font(12.0, 400);
-                let f_row = mk_font(14.5, 400);
-                let f_row_bold = mk_font(14.5, 700);
-                let f_cd = mk_font(15.0, 700);
-                let old_font = SelectObject(dc, f_title);
-
-                let pad = s(16.0);
-                if let Some(snapshot) = state.display.snapshot() {
-                    // Header: Title + Hijri date on right, Countdown on left
-                    SetTextColor(dc, COLORREF(0x00f5f3f5));
-                    draw_aligned(dc, "مواقيت الصلاة", pad, s(14.0), w - pad, s(36.0), DT_RIGHT | DT_RTLREADING);
-
-                    SelectObject(dc, f_sub);
-                    SetTextColor(dc, COLORREF(0x00a29aa2));
-                    draw_aligned(dc, &snapshot.day.hijri_ar, pad, s(38.0), w - pad, s(56.0), DT_RIGHT | DT_RTLREADING);
-
-                    if let Some(status) = &snapshot.status {
-                        SelectObject(dc, f_sub);
-                        SetTextColor(dc, COLORREF(0x00a29aa2));
-                        draw_aligned(dc, &format!("المتبقي لـ {}", status.next_name_ar), pad, s(16.0), w / 2, s(34.0), DT_LEFT | DT_RTLREADING);
-
-                        SelectObject(dc, f_cd);
-                        SetTextColor(dc, COLORREF(0x00483eff)); // GOLD_HI (#FF3E48 in BGR)
-                        draw_aligned(dc, &status.countdown_hms(), pad, s(34.0), w / 2, s(56.0), DT_LEFT);
-                    }
-
-                    // Divider
-                    let div_y = s(68.0);
-                    let div_rect = RECT { left: pad, top: div_y, right: w - pad, bottom: div_y + 1 };
-                    let div_brush = CreateSolidBrush(COLORREF(0x002f282f));
-                    FillRect(dc, &div_rect, div_brush);
-                    let _ = DeleteObject(div_brush);
-
-                    // 6 Prayer Rows
-                    let row_h = s(38.0);
-                    let start_y = s(78.0);
-                    let next_idx = snapshot.status.as_ref().filter(|st| !st.is_tomorrow).map(|st| st.next_idx);
-                    for (i, entry) in snapshot.day.entries.iter().enumerate() {
-                        let y0 = start_y + i as i32 * row_h;
-                        let y1 = y0 + row_h - s(4.0);
-                        let is_next = next_idx == Some(i);
-                        let is_past = entry.timestamp < snapshot.timestamp && !is_next;
-
-                        if is_next {
-                            let hi_pen = CreatePen(PS_SOLID, 1, COLORREF(0x003a2468));
-                            let hi_brush = CreateSolidBrush(COLORREF(0x00241838));
-                            let op = SelectObject(dc, hi_pen);
-                            let ob = SelectObject(dc, hi_brush);
-                            let _ = RoundRect(dc, pad - s(4.0), y0, w - pad + s(4.0), y1, s(10.0), s(10.0));
-                            SelectObject(dc, ob);
-                            SelectObject(dc, op);
-                            let _ = DeleteObject(hi_brush);
-                            let _ = DeleteObject(hi_pen);
-                        }
-
-                        SelectObject(dc, if is_next { f_row_bold } else { f_row });
-                        let name_col = if is_next {
-                            COLORREF(0x00ffffff)
-                        } else if is_past {
-                            COLORREF(0x0088828a)
-                        } else {
-                            COLORREF(0x00ece9ec)
-                        };
-                        let time_col = if is_next {
-                            COLORREF(0x006052ff)
-                        } else if is_past {
-                            COLORREF(0x007c767e)
-                        } else {
-                            COLORREF(0x00d8d4d8)
-                        };
-                        SetTextColor(dc, name_col);
-                        draw_aligned(dc, &entry.name_ar, w / 2, y0, w - pad - s(4.0), y1, DT_RIGHT | DT_RTLREADING);
-                        SetTextColor(dc, time_col);
-                        draw_aligned(dc, &entry.time_12h_ar(), pad + s(4.0), y0, w / 2, y1, DT_LEFT | DT_RTLREADING);
-                    }
-                } else {
-                    SelectObject(dc, f_row);
-                    SetTextColor(dc, COLORREF(0x00a29aa2));
-                    draw_line(dc, "جارٍ تحميل مواقيت الصلاة...", 0, 0, w, h, true);
-                }
-
-                SelectObject(dc, old_font);
-                for f in [f_title, f_sub, f_row, f_row_bold, f_cd] {
-                    if !f.0.is_null() {
-                        let _ = DeleteObject(f);
-                    }
-                }
-            }
-            let _ = EndPaint(hwnd, &paint);
-        }
-    }
-
-    fn draw_aligned(dc: HDC, text: &str, left: i32, top: i32, right: i32, bottom: i32, align: windows::Win32::Graphics::Gdi::DRAW_TEXT_FORMAT) {
-        let mut text: Vec<u16> = text.encode_utf16().collect();
-        let mut rect = RECT { left, top, right, bottom };
-        unsafe {
-            DrawTextW(dc, &mut text, &mut rect, align | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-        }
-    }
-
     fn draw_line(dc: HDC, text: &str, left: i32, top: i32, right: i32, bottom: i32, rtl: bool) {
         let mut text: Vec<u16> = text.encode_utf16().collect();
         let mut rect = RECT {
@@ -904,9 +573,6 @@ mod native {
                 display: crate::prayer::PrayerManager::new().display(),
                 offset: Arc::new(AtomicU16::new(0)),
                 text: RefCell::new(None),
-                flyout: Cell::new(0),
-                flyout_shown_at: Cell::new(None),
-                flyout_hidden_at: Cell::new(None),
             };
             // Create the native window without its timer so it remains hidden during the test.
             let hwnd = create_window(&state).unwrap();
