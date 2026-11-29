@@ -102,12 +102,17 @@ impl StreamShared {
 /// `Read + Seek` cursor over a progressively downloaded `StreamShared` buffer.
 struct StreamReader {
     shared: Arc<StreamShared>,
+    base_offset: usize,
     pos: usize,
 }
 
 impl StreamReader {
     fn new(shared: Arc<StreamShared>) -> Self {
-        Self { shared, pos: 0 }
+        Self { shared, base_offset: 0, pos: 0 }
+    }
+
+    fn new_at(shared: Arc<StreamShared>, base_offset: usize) -> Self {
+        Self { shared, base_offset, pos: base_offset }
     }
 }
 
@@ -134,22 +139,21 @@ impl Read for StreamReader {
 impl Seek for StreamReader {
     fn seek(&mut self, from: SeekFrom) -> io::Result<u64> {
         let st = self.shared.state.lock().map_err(|_| io::Error::other("lock poisoned"))?;
-        let base: i64 = match from {
-            SeekFrom::Start(n) => {
-                self.pos = n as usize;
-                return Ok(self.pos as u64);
-            }
-            SeekFrom::Current(d) => self.pos as i64 + d,
+        let base_off = self.base_offset as i64;
+        let cur_virt = (self.pos as i64 - base_off).max(0);
+        let virt: i64 = match from {
+            SeekFrom::Start(n) => n as i64,
+            SeekFrom::Current(d) => cur_virt + d,
             SeekFrom::End(d) => {
-                let len = st.total_len.unwrap_or(st.data.len() as u64) as i64;
-                len + d
+                let raw_len = st.total_len.unwrap_or(st.data.len() as u64) as i64;
+                (raw_len - base_off).max(0) + d
             }
         };
-        if base < 0 {
+        if virt < 0 {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "negative seek"));
         }
-        self.pos = base as usize;
-        Ok(self.pos as u64)
+        self.pos = self.base_offset.saturating_add(virt as usize);
+        Ok(virt as u64)
     }
 }
 
@@ -475,17 +479,32 @@ impl<S: Source<Item = f32>> Source for EnhanceSource<S> {
 pub struct AudioEngine {
     _stream: Option<OutputStream>,
     handle: Option<OutputStreamHandle>,
-    sink: Arc<Mutex<Option<Sink>>>,
+    sink: Arc<Mutex<Option<Arc<Sink>>>>,
     active_stream: Arc<Mutex<Option<Arc<StreamShared>>>>,
+    current_url: Option<String>,
     play_gen: Arc<AtomicU64>,
+    seek_gen: Arc<AtomicU64>,
     pub enhance: Arc<AtomicBool>,
     pub mono: Arc<AtomicBool>,
     pub eq_enabled: Arc<AtomicBool>,
     pub eq_gains: Arc<Mutex<[f32; 6]>>,
     pub eq_dirty: Arc<AtomicBool>,
     pub loading: Arc<AtomicBool>,
+    pub seeking: Arc<AtomicBool>,
+    desired_paused: Arc<AtomicBool>,
+    is_cached: Arc<AtomicBool>,
     /// Track length in milliseconds (0 = unknown). Filled once headers are decoded.
     pub total_ms: Arc<AtomicU64>,
+    /// Byte length of the full MP3 file (from HTTP Content-Length or cache).
+    file_total_bytes: Arc<AtomicU64>,
+    /// Byte offset where MP3 audio frames begin (past any ID3v2 tag).
+    audio_start_byte: Arc<AtomicU64>,
+    /// Starting byte offset of the active HTTP stream (0 = full stream from start).
+    stream_start_byte: Arc<AtomicU64>,
+    /// Base playback timestamp in ms when playing from an HTTP Range offset.
+    pos_offset_ms: Arc<AtomicU64>,
+    /// Target timestamp in ms while an async seek is in progress.
+    seek_target_ms: Arc<AtomicU64>,
     pub volume: f32,
     pub speed: f32,
     pub muted: bool,
@@ -504,20 +523,35 @@ impl AudioEngine {
             handle,
             sink: Arc::new(Mutex::new(None)),
             active_stream: Arc::new(Mutex::new(None)),
+            current_url: None,
             play_gen: Arc::new(AtomicU64::new(0)),
+            seek_gen: Arc::new(AtomicU64::new(0)),
             enhance: Arc::new(AtomicBool::new(enhance_on)),
             mono: Arc::new(AtomicBool::new(mono_on)),
             eq_enabled: Arc::new(AtomicBool::new(eq_on)),
             eq_gains: Arc::new(Mutex::new(gains)),
             eq_dirty: Arc::new(AtomicBool::new(false)),
             loading: Arc::new(AtomicBool::new(false)),
+            seeking: Arc::new(AtomicBool::new(false)),
+            desired_paused: Arc::new(AtomicBool::new(false)),
+            is_cached: Arc::new(AtomicBool::new(false)),
             total_ms: Arc::new(AtomicU64::new(0)),
+            file_total_bytes: Arc::new(AtomicU64::new(0)),
+            audio_start_byte: Arc::new(AtomicU64::new(0)),
+            stream_start_byte: Arc::new(AtomicU64::new(0)),
+            pos_offset_ms: Arc::new(AtomicU64::new(0)),
+            seek_target_ms: Arc::new(AtomicU64::new(0)),
             volume: 0.9,
             speed: 1.0,
             muted: false,
             started_at: None,
             paused_elapsed: Duration::ZERO,
         }
+    }
+
+    /// True while initial buffering OR an asynchronous seek is in progress.
+    pub fn is_loading(&self) -> bool {
+        self.loading.load(Ordering::Relaxed) || self.seeking.load(Ordering::Relaxed)
     }
 
     pub fn set_eq_gains(&self, gains: [f32; 6]) {
@@ -534,6 +568,7 @@ impl AudioEngine {
     pub fn play_url_at(&mut self, url: String, start_secs: f32) {
         self.stop();
         let Some(handle) = self.handle.clone() else { return; };
+        self.current_url = Some(url.clone());
         let gen = self.play_gen.fetch_add(1, Ordering::SeqCst) + 1;
         let play_gen = self.play_gen.clone();
         let sink_arc = self.sink.clone();
@@ -544,8 +579,18 @@ impl AudioEngine {
         let eq_gains = self.eq_gains.clone();
         let eq_dirty = self.eq_dirty.clone();
         let loading = self.loading.clone();
+        let is_cached = self.is_cached.clone();
         let total_ms = self.total_ms.clone();
+        let file_total_bytes = self.file_total_bytes.clone();
+        let audio_start_byte = self.audio_start_byte.clone();
+        let stream_start_byte = self.stream_start_byte.clone();
+        let pos_offset_ms = self.pos_offset_ms.clone();
         total_ms.store(0, Ordering::SeqCst);
+        file_total_bytes.store(0, Ordering::SeqCst);
+        audio_start_byte.store(0, Ordering::SeqCst);
+        stream_start_byte.store(0, Ordering::SeqCst);
+        pos_offset_ms.store(0, Ordering::SeqCst);
+        self.desired_paused.store(false, Ordering::SeqCst);
         let vol = if self.muted { 0.0 } else { self.volume };
         let spd = self.speed;
         loading.store(true, Ordering::SeqCst);
@@ -560,6 +605,9 @@ impl AudioEngine {
                     if play_gen.load(Ordering::SeqCst) != gen {
                         return;
                     }
+                    is_cached.store(true, Ordering::SeqCst);
+                    file_total_bytes.store(buf.len() as u64, Ordering::SeqCst);
+                    audio_start_byte.store(id3v2_size(&buf) as u64, Ordering::SeqCst);
                     let estimated = mp3_duration(&buf, Some(buf.len() as u64));
                     if let Ok(dec) = Decoder::new(Cursor::new(buf)) {
                         let dur = dec.total_duration().or(estimated);
@@ -581,8 +629,10 @@ impl AudioEngine {
                             }
                             if play_gen.load(Ordering::SeqCst) == gen {
                                 if let Ok(mut guard) = sink_arc.lock() {
-                                    *guard = Some(s);
+                                    *guard = Some(Arc::new(s));
                                 }
+                            } else {
+                                s.stop();
                             }
                         }
                     }
@@ -614,6 +664,9 @@ impl AudioEngine {
                 .header("Content-Length")
                 .and_then(|s| s.parse::<u64>().ok())
                 .filter(|&n| n > 0);
+            if let Some(n) = content_len {
+                file_total_bytes.store(n, Ordering::SeqCst);
+            }
             let shared = StreamShared::new(content_len);
             if let Ok(mut g) = active_stream.lock() {
                 if let Some(old) = g.replace(shared.clone()) {
@@ -625,6 +678,7 @@ impl AudioEngine {
             let dl_shared = shared.clone();
             let dl_gen = play_gen.clone();
             let dl_total_ms = total_ms.clone();
+            let dl_file_bytes = file_total_bytes.clone();
             let mut reader = resp.into_reader();
             std::thread::spawn(move || {
                 let mut chunk = [0u8; 16 * 1024];
@@ -650,6 +704,7 @@ impl AudioEngine {
                 if let Ok(mut st) = dl_shared.state.lock() {
                     if st.total_len.is_none() {
                         st.total_len = Some(st.data.len() as u64);
+                        dl_file_bytes.store(st.data.len() as u64, Ordering::SeqCst);
                     }
                     if dl_gen.load(Ordering::SeqCst) == gen && dl_total_ms.load(Ordering::Relaxed) == 0 {
                         if let Some(d) = mp3_duration(&st.data, st.total_len) {
@@ -673,6 +728,7 @@ impl AudioEngine {
                 return;
             }
 
+            audio_start_byte.store(id3v2_size(&head) as u64, Ordering::SeqCst);
             let estimated = mp3_duration(&head, total_len);
             if let Some(d) = estimated {
                 total_ms.store(d.as_millis() as u64, Ordering::SeqCst);
@@ -700,7 +756,7 @@ impl AudioEngine {
                     }
                     if play_gen.load(Ordering::SeqCst) == gen {
                         if let Ok(mut guard) = sink_arc.lock() {
-                            *guard = Some(s);
+                            *guard = Some(Arc::new(s));
                         }
                     } else {
                         s.stop();
@@ -716,26 +772,40 @@ impl AudioEngine {
 
     pub fn stop(&mut self) {
         self.play_gen.fetch_add(1, Ordering::SeqCst);
+        self.seek_gen.fetch_add(1, Ordering::SeqCst);
         if let Ok(mut g) = self.active_stream.lock() {
             if let Some(st) = g.take() {
                 st.cancel();
             }
         }
         if let Ok(mut g) = self.sink.lock() {
-            if let Some(s) = g.take() { s.stop(); }
+            if let Some(s) = g.take() {
+                s.stop();
+            }
         }
         self.loading.store(false, Ordering::SeqCst);
+        self.seeking.store(false, Ordering::SeqCst);
+        self.desired_paused.store(false, Ordering::SeqCst);
+        self.is_cached.store(false, Ordering::SeqCst);
         self.started_at = None;
         self.paused_elapsed = Duration::ZERO;
         self.total_ms.store(0, Ordering::SeqCst);
+        self.file_total_bytes.store(0, Ordering::SeqCst);
+        self.audio_start_byte.store(0, Ordering::SeqCst);
+        self.stream_start_byte.store(0, Ordering::SeqCst);
+        self.pos_offset_ms.store(0, Ordering::SeqCst);
+        self.seek_target_ms.store(0, Ordering::SeqCst);
     }
 
     pub fn is_paused(&self) -> bool {
+        if self.seeking.load(Ordering::Relaxed) {
+            return self.desired_paused.load(Ordering::Relaxed);
+        }
         self.sink.lock().ok().and_then(|g| g.as_ref().map(|s| s.is_paused())).unwrap_or(true)
     }
 
     pub fn is_finished(&self) -> bool {
-        if self.loading.load(Ordering::Relaxed) { return false; }
+        if self.is_loading() { return false; }
         self.sink.lock().ok().and_then(|g| g.as_ref().map(|s| s.empty())).unwrap_or(false)
     }
 
@@ -744,9 +814,11 @@ impl AudioEngine {
             if let Some(s) = g.as_ref() {
                 if s.is_paused() {
                     s.play();
+                    self.desired_paused.store(false, Ordering::SeqCst);
                     self.started_at = Some(Instant::now());
                 } else {
                     s.pause();
+                    self.desired_paused.store(true, Ordering::SeqCst);
                     if let Some(st) = self.started_at.take() {
                         self.paused_elapsed += st.elapsed();
                     }
@@ -783,26 +855,246 @@ impl AudioEngine {
     pub fn total_secs(&self) -> u64 { self.total_ms.load(Ordering::Relaxed) / 1000 }
 
     pub fn elapsed_f32(&self) -> f32 {
-        if self.loading.load(Ordering::Relaxed) { return 0.0; }
+        if self.seeking.load(Ordering::Relaxed) {
+            return self.seek_target_ms.load(Ordering::Relaxed) as f32 / 1000.0;
+        }
+        if self.loading.load(Ordering::Relaxed) {
+            return self.pos_offset_ms.load(Ordering::Relaxed) as f32 / 1000.0;
+        }
+        let base = self.pos_offset_ms.load(Ordering::Relaxed) as f32 / 1000.0;
         if let Ok(g) = self.sink.lock() {
             if let Some(s) = g.as_ref() {
-                return s.get_pos().as_secs_f32();
+                return base + s.get_pos().as_secs_f32();
             }
         }
-        0.0
+        base
     }
 
-    /// Jump to an exact timestamp in seconds.
+    /// Jump to an exact timestamp in seconds without ever blocking the UI thread.
+    /// Uses fast in-memory async `try_seek` when buffered/cached, or HTTP Range jump
+    /// when seeking to an unbuffered part of a large streaming track.
     pub fn seek_secs(&mut self, secs: f32) {
-        let target = Duration::from_secs_f32(secs.max(0.0));
-        if let Ok(g) = self.sink.lock() {
-            if let Some(s) = g.as_ref() {
-                if s.try_seek(target).is_ok() {
-                    self.paused_elapsed = target;
-                    self.started_at = if s.is_paused() { None } else { Some(Instant::now()) };
+        let total_s = self.total_ms.load(Ordering::Relaxed) as f32 / 1000.0;
+        let clamped = if total_s > 0.0 { secs.clamp(0.0, (total_s - 0.5).max(0.0)) } else { secs.max(0.0) };
+        let target_ms = (clamped * 1000.0) as u64;
+        let target = Duration::from_secs_f32(clamped);
+
+        self.seek_target_ms.store(target_ms, Ordering::SeqCst);
+        self.seeking.store(true, Ordering::SeqCst);
+        self.paused_elapsed = target;
+
+        let sgen = self.seek_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        let file_bytes = self.file_total_bytes.load(Ordering::Relaxed);
+        let audio_start = self.audio_start_byte.load(Ordering::Relaxed);
+        let stream_start = self.stream_start_byte.load(Ordering::Relaxed);
+        let cached = self.is_cached.load(Ordering::Relaxed);
+
+        let est_byte = if total_s > 0.0 && file_bytes > audio_start {
+            let frac = (clamped as f64 / total_s as f64).clamp(0.0, 0.998);
+            audio_start + ((file_bytes - audio_start) as f64 * frac) as u64
+        } else {
+            0
+        };
+
+        // Check if target is already available in memory (cached on disk or buffered in RAM from byte 0)
+        let buffered_in_ram = if cached {
+            true
+        } else if stream_start == 0 {
+            self.active_stream.lock().ok().and_then(|g| {
+                g.as_ref().map(|shared| {
+                    shared.state.lock().ok().map(|st| {
+                        st.finished || (est_byte > 0 && est_byte + 256 * 1024 <= st.data.len() as u64)
+                    }).unwrap_or(false)
+                })
+            }).unwrap_or(false)
+        } else {
+            false
+        };
+
+        // Fast path: in-memory async seek on a background thread (never blocks UI!)
+        if buffered_in_ram || self.current_url.is_none() || file_bytes == 0 || total_s <= 0.0 {
+            let sink_opt = self.sink.lock().ok().and_then(|g| g.as_ref().cloned());
+            let Some(sink) = sink_opt else {
+                self.seeking.store(false, Ordering::SeqCst);
+                return;
+            };
+            let pgen = self.play_gen.load(Ordering::SeqCst);
+            let play_gen = self.play_gen.clone();
+            let seek_gen = self.seek_gen.clone();
+            let seeking = self.seeking.clone();
+            std::thread::spawn(move || {
+                if seek_gen.load(Ordering::SeqCst) != sgen || play_gen.load(Ordering::SeqCst) != pgen {
+                    return;
                 }
+                let _ = sink.try_seek(target);
+                if seek_gen.load(Ordering::SeqCst) == sgen && play_gen.load(Ordering::SeqCst) == pgen {
+                    seeking.store(false, Ordering::SeqCst);
+                }
+            });
+            return;
+        }
+
+        // Fast HTTP Range seek for unbuffered regions of long streaming MP3s
+        let Some(url) = self.current_url.clone() else {
+            self.seeking.store(false, Ordering::SeqCst);
+            return;
+        };
+        let Some(handle) = self.handle.clone() else {
+            self.seeking.store(false, Ordering::SeqCst);
+            return;
+        };
+
+        let gen = self.play_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        // Cancel previous stream & stop previous sink immediately (non-blocking)
+        if let Ok(mut g) = self.active_stream.lock() {
+            if let Some(old) = g.take() {
+                old.cancel();
             }
         }
+        if let Ok(mut g) = self.sink.lock() {
+            if let Some(old) = g.take() {
+                old.stop();
+            }
+        }
+
+        let use_range = est_byte > audio_start + 64 * 1024;
+        let req_start_byte = if use_range { est_byte } else { 0 };
+        self.stream_start_byte.store(req_start_byte, Ordering::SeqCst);
+        self.pos_offset_ms.store(if use_range { target_ms } else { 0 }, Ordering::SeqCst);
+
+        let play_gen = self.play_gen.clone();
+        let sink_arc = self.sink.clone();
+        let active_stream = self.active_stream.clone();
+        let enhance = self.enhance.clone();
+        let mono = self.mono.clone();
+        let eq_enabled = self.eq_enabled.clone();
+        let eq_gains = self.eq_gains.clone();
+        let eq_dirty = self.eq_dirty.clone();
+        let seeking = self.seeking.clone();
+        let desired_paused = self.desired_paused.clone();
+        let stream_start_byte = self.stream_start_byte.clone();
+        let pos_offset_ms = self.pos_offset_ms.clone();
+        let vol = if self.muted { 0.0 } else { self.volume };
+        let spd = self.speed;
+
+        std::thread::spawn(move || {
+            let agent = ureq::AgentBuilder::new()
+                .timeout_connect(Duration::from_secs(10))
+                .timeout_read(Duration::from_secs(20))
+                .build();
+            let mut req = agent.get(&url).set("User-Agent", "AD-Quran/2.0");
+            if use_range {
+                req = req.set("Range", &format!("bytes={}-", req_start_byte));
+            }
+            let resp = match req.call() {
+                Ok(r) => r,
+                Err(_) => {
+                    if play_gen.load(Ordering::SeqCst) == gen {
+                        seeking.store(false, Ordering::SeqCst);
+                    }
+                    return;
+                }
+            };
+            if play_gen.load(Ordering::SeqCst) != gen {
+                return;
+            }
+
+            let is_partial = use_range && resp.status() == 206;
+            if !is_partial {
+                stream_start_byte.store(0, Ordering::SeqCst);
+                pos_offset_ms.store(0, Ordering::SeqCst);
+            }
+            let content_len = resp
+                .header("Content-Length")
+                .and_then(|s| s.parse::<u64>().ok())
+                .filter(|&n| n > 0);
+            let shared = StreamShared::new(content_len);
+            if let Ok(mut g) = active_stream.lock() {
+                if let Some(old) = g.replace(shared.clone()) {
+                    old.cancel();
+                }
+            }
+
+            // Background chunk reader for the new stream
+            let dl_shared = shared.clone();
+            let dl_gen = play_gen.clone();
+            let mut reader = resp.into_reader();
+            std::thread::spawn(move || {
+                let mut chunk = [0u8; 16 * 1024];
+                loop {
+                    if dl_gen.load(Ordering::SeqCst) != gen {
+                        dl_shared.cancel();
+                        return;
+                    }
+                    match reader.read(&mut chunk) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            if let Ok(mut st) = dl_shared.state.lock() {
+                                if st.cancelled {
+                                    return;
+                                }
+                                st.data.extend_from_slice(&chunk[..n]);
+                                dl_shared.cvar.notify_all();
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+                if let Ok(mut st) = dl_shared.state.lock() {
+                    if st.total_len.is_none() {
+                        st.total_len = Some(st.data.len() as u64);
+                    }
+                    st.finished = true;
+                    dl_shared.cvar.notify_all();
+                }
+            });
+
+            let Some((head, _)) = shared.wait_prebuffer(PREBUFFER_BYTES) else {
+                if play_gen.load(Ordering::SeqCst) == gen {
+                    seeking.store(false, Ordering::SeqCst);
+                }
+                return;
+            };
+            if play_gen.load(Ordering::SeqCst) != gen {
+                shared.cancel();
+                return;
+            }
+
+            let sync_off = if is_partial { find_mp3_sync(&head).unwrap_or(0) } else { 0 };
+            let stream_reader = StreamReader::new_at(shared.clone(), sync_off);
+            if let Ok(dec) = Decoder::new(stream_reader) {
+                if let Ok(s) = Sink::try_new(&handle) {
+                    s.set_volume(vol);
+                    s.set_speed(spd);
+                    if desired_paused.load(Ordering::Acquire) {
+                        s.pause();
+                    }
+                    let src = EnhanceSource::new(
+                        dec.convert_samples::<f32>(),
+                        enhance,
+                        mono,
+                        eq_enabled,
+                        eq_gains,
+                        eq_dirty,
+                    );
+                    s.append(src);
+                    if !is_partial && clamped > 1.0 {
+                        let _ = s.try_seek(target);
+                    }
+                    if play_gen.load(Ordering::SeqCst) == gen {
+                        if let Ok(mut guard) = sink_arc.lock() {
+                            *guard = Some(Arc::new(s));
+                        }
+                    } else {
+                        s.stop();
+                        shared.cancel();
+                    }
+                }
+            }
+            if play_gen.load(Ordering::SeqCst) == gen {
+                seeking.store(false, Ordering::SeqCst);
+            }
+        });
     }
 
     /// Jump to a position (0.0..=1.0).
@@ -811,6 +1103,69 @@ impl AudioEngine {
         if total <= 0.0 { return; }
         self.seek_secs(total * frac.clamp(0.0, 1.0));
     }
+}
+
+/// Byte length of an ID3v2 header at the start of an MP3 buffer (0 if none).
+fn id3v2_size(d: &[u8]) -> usize {
+    if d.len() > 10 && &d[0..3] == b"ID3" {
+        10 + (((d[6] & 0x7f) as usize) << 21
+            | ((d[7] & 0x7f) as usize) << 14
+            | ((d[8] & 0x7f) as usize) << 7
+            | (d[9] & 0x7f) as usize)
+    } else {
+        0
+    }
+}
+
+/// Parse an MPEG Layer III frame header and return `(ver, sr_idx, frame_len_bytes)`.
+fn parse_mp3_frame_header(h: &[u8]) -> Option<(u8, usize, usize)> {
+    if h.len() < 4 || h[0] != 0xFF || (h[1] & 0xE0) != 0xE0 {
+        return None;
+    }
+    let ver = (h[1] >> 3) & 3;
+    let layer = (h[1] >> 1) & 3;
+    let br_idx = (h[2] >> 4) as usize;
+    let sr_idx = ((h[2] >> 2) & 3) as usize;
+    let padding = ((h[2] >> 1) & 1) as usize;
+    if ver == 1 || layer != 1 || br_idx == 0 || br_idx == 15 || sr_idx == 3 {
+        return None;
+    }
+    const BR1: [u32; 15] = [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320];
+    const BR2: [u32; 15] = [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160];
+    const SR1: [u32; 3] = [44100, 48000, 32000];
+    let mpeg1 = ver == 3;
+    let kbps = if mpeg1 { BR1[br_idx] } else { BR2[br_idx] };
+    let sr = SR1[sr_idx] / if ver == 3 { 1 } else if ver == 2 { 2 } else { 4 };
+    let coef = if mpeg1 { 144 } else { 72 };
+    let frame_len = (coef * kbps * 1000 / sr) as usize + padding;
+    if frame_len < 24 {
+        return None;
+    }
+    Some((ver, sr_idx, frame_len))
+}
+
+/// Find the byte offset of the first verified MPEG Layer III frame sync (confirmed by a second consecutive frame).
+fn find_mp3_sync(d: &[u8]) -> Option<usize> {
+    let limit = d.len().saturating_sub(4).min(32 * 1024);
+    for i in 0..limit {
+        if let Some((ver, sr_idx, flen)) = parse_mp3_frame_header(&d[i..i + 4]) {
+            let next = i + flen;
+            if next + 4 <= d.len() {
+                if let Some((v2, sr2, _)) = parse_mp3_frame_header(&d[next..next + 4]) {
+                    if v2 == ver && sr2 == sr_idx {
+                        return Some(i);
+                    }
+                }
+            }
+        }
+    }
+    // Fallback: single valid frame header if buffer is very short
+    for i in 0..limit {
+        if parse_mp3_frame_header(&d[i..i + 4]).is_some() {
+            return Some(i);
+        }
+    }
+    None
 }
 
 /// Cheap MP3 length estimate (VBR via Xing/Info frame count, or CBR from first frame + total_len).
@@ -899,5 +1254,34 @@ mod tests {
         let (head, total) = shared.wait_prebuffer(PREBUFFER_BYTES).unwrap();
         let dur = mp3_duration(&head, total).expect("should detect duration past 100KB ID3v2");
         assert!((dur.as_secs() as i64 - 100).abs() <= 1, "expected ~100s, got {:?}", dur);
+    }
+
+    #[test]
+    fn find_mp3_sync_aligns_past_partial_frame_and_virtual_reader_seeks() {
+        // MPEG1 Layer3 128kbps 44100Hz padding=0 -> frame_len = 144 * 128000 / 44100 = 417 bytes
+        let mut buf = vec![0x33u8; 77]; // leading partial frame garbage
+        let frame_start = buf.len();
+        for _ in 0..3 {
+            let mut frame = vec![0x00u8; 417];
+            frame[0] = 0xFF;
+            frame[1] = 0xFB;
+            frame[2] = 0x90;
+            frame[3] = 0x00;
+            buf.extend_from_slice(&frame);
+        }
+        assert_eq!(find_mp3_sync(&buf), Some(frame_start));
+
+        let shared = StreamShared::new(Some(buf.len() as u64));
+        {
+            let mut st = shared.state.lock().unwrap();
+            st.data.extend_from_slice(&buf);
+            st.finished = true;
+        }
+        let mut r = StreamReader::new_at(shared, frame_start);
+        let mut hdr = [0u8; 4];
+        r.read_exact(&mut hdr).unwrap();
+        assert_eq!(hdr, [0xFF, 0xFB, 0x90, 0x00]);
+        assert_eq!(r.seek(SeekFrom::Start(0)).unwrap(), 0);
+        assert_eq!(r.seek(SeekFrom::End(0)).unwrap(), (417 * 3) as u64);
     }
 }

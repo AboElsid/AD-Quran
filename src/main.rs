@@ -711,7 +711,7 @@ impl AdQuranApp {
             return;
         }
         let Some(key) = self.track_progress_key() else { return };
-        if self.audio.loading.load(Ordering::Relaxed) {
+        if self.audio.is_loading() {
             return;
         }
         let el = self.audio.elapsed_f32();
@@ -1250,7 +1250,7 @@ impl eframe::App for AdQuranApp {
         }
 
         // keep UI alive while audio is loading/playing, idle otherwise
-        let busy = self.track.is_some() && (self.audio.loading.load(Ordering::Relaxed) || !self.audio.is_paused());
+        let busy = self.track.is_some() && (self.audio.is_loading() || !self.audio.is_paused());
         if busy {
             self.save_current_progress(false);
             ctx.request_repaint_after(std::time::Duration::from_millis(120));
@@ -1802,7 +1802,7 @@ impl AdQuranApp {
                 let cx = rect.center().x;
                 let cy1 = rect.top() + 33.0;
                 let playing = self.track.is_some() && !self.audio.is_paused();
-                let loading = self.audio.loading.load(Ordering::Relaxed);
+                let loading = self.audio.is_loading();
 
                 let r = icon_btn(ui, pos2(cx - 112.0, cy1), 36.0, "pl_rep", |p, c, t| {
                     let col = if self.repeat { GOLD } else { mix(MUTED, TEXT, t) };
