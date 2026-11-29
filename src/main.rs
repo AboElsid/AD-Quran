@@ -1689,66 +1689,6 @@ impl eframe::App for AdQuranApp {
                 }
                 ui.add_space(8.0);
             }
-            // Auto-update banner (only shown when a newer GitHub Release exists)
-            if let updater::UpdateStatus::Available(info) = self.updater.status() {
-                let has_notes = !info.notes.is_empty();
-                let is_dl = self.updater.downloading.load(Ordering::Relaxed);
-                let banner_h = if has_notes && !is_dl { 62.0 } else { 46.0 };
-                let (urect, _) = ui.allocate_exact_size(vec2(ui.available_width(), banner_h), Sense::hover());
-                let up = ui.painter().clone();
-                up.rect_filled(urect, 14.0, GOLD.gamma_multiply(0.16));
-                up.rect_stroke(urect, 14.0, Stroke::new(1.0_f32, GOLD.gamma_multiply(0.55)));
-                let msg = if is_dl {
-                    format!("جاري تحميل التحديث {} وتثبيته تلقائياً...", info.version)
-                } else {
-                    format!("يوجد تحديث جديد ({}) متاح الآن لـ AD Quran", info.version)
-                };
-                let btns_w = if is_dl { 32.0 } else if has_notes { 275.0 } else { 150.0 };
-                let text_w = (urect.width() - btns_w).max(140.0);
-                if has_notes && !is_dl {
-                    txt(&up, pos2(urect.right() - 16.0, urect.center().y - 11.0), Align2::RIGHT_CENTER, &msg, 14.0, TEXT, text_w);
-                    txt(&up, pos2(urect.right() - 16.0, urect.center().y + 12.0), Align2::RIGHT_CENTER, &info.notes[0], 12.5, MUTED, text_w);
-                } else {
-                    txt(&up, pos2(urect.right() - 16.0, urect.center().y), Align2::RIGHT_CENTER, &msg, 13.5, TEXT, text_w);
-                }
-                if !is_dl {
-                    let (ubtn, _) = pill_abs(ui, urect.left() + 132.0, urect.center().y, "تحديث الآن", true, false);
-                    if ubtn.clicked() {
-                        self.updater.start_silent_update(info.download_url.clone());
-                    }
-                    if has_notes {
-                        let lbl = if self.show_update_notes { "إخفاء" } else { "ما الجديد؟" };
-                        let (nbtn, _) = pill_abs(ui, urect.left() + 256.0, urect.center().y, lbl, false, false);
-                        if nbtn.clicked() {
-                            self.show_update_notes = !self.show_update_notes;
-                        }
-                    }
-                }
-                if self.show_update_notes && has_notes {
-                    ui.add_space(6.0);
-                    let row_h = 24.0;
-                    let card_h = 34.0 + info.notes.len() as f32 * row_h;
-                    let (nrect, _) = ui.allocate_exact_size(vec2(ui.available_width(), card_h), Sense::hover());
-                    let np = ui.painter().clone();
-                    np.rect_filled(nrect, 14.0, CARD);
-                    np.rect_stroke(nrect, 14.0, Stroke::new(1.0_f32, Color32::from_white_alpha(18)));
-                    txt(
-                        &np,
-                        pos2(nrect.right() - 16.0, nrect.top() + 16.0),
-                        Align2::RIGHT_CENTER,
-                        &format!("ما الجديد في الإصدار {}:", info.version),
-                        13.0,
-                        GOLD_HI,
-                        nrect.width() - 32.0,
-                    );
-                    for (i, line) in info.notes.iter().enumerate() {
-                        let y = nrect.top() + 38.0 + i as f32 * row_h;
-                        np.circle_filled(pos2(nrect.right() - 20.0, y), 3.0, GOLD);
-                        txt(&np, pos2(nrect.right() - 32.0, y), Align2::RIGHT_CENTER, line, 12.5, TEXT, nrect.width() - 52.0);
-                    }
-                }
-                ui.add_space(8.0);
-            }
             ui.push_id(key, |ui| {
                 egui::ScrollArea::vertical().scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).auto_shrink([false, false]).show_viewport(ui, |ui, viewport| {
                     let prayer_view = matches!(self.view, View::Prayer);
@@ -1855,13 +1795,20 @@ impl AdQuranApp {
 
     fn top_app_menu(&mut self, ui: &egui::Ui, center: Pos2, compact: bool) {
         let popup_id = ui.id().with("app_menu");
+        let updates = self.updater.status();
+        let has_update = matches!(&updates, updater::UpdateStatus::Available(_));
+        let tooltip = if has_update {
+            "قائمة البرنامج · يوجد تحديث جديد!"
+        } else {
+            "قائمة البرنامج"
+        };
         let rect = Rect::from_center_size(center, Vec2::splat(34.0));
-        let trigger = click(ui, rect, "app_menu_trigger").on_hover_text(a("قائمة البرنامج"));
+        let trigger = click(ui, rect, "app_menu_trigger").on_hover_text(a(tooltip));
         if trigger.clicked() {
             ui.memory_mut(|m| m.toggle_popup(popup_id));
         }
         let open = ui.memory(|m| m.is_popup_open(popup_id));
-        trigger.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, true, open, "قائمة البرنامج"));
+        trigger.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, true, open, tooltip));
         let hover = hov(ui, &trigger).max(if trigger.has_focus() || open { 1.0 } else { 0.0 });
         let p = ui.painter();
         let fill = if open { Color32::from_rgb(55, 30, 39) } else { CARD_HI };
@@ -1869,9 +1816,15 @@ impl AdQuranApp {
         for offset in [-5.0, 0.0, 5.0] {
             p.circle_filled(center + vec2(offset, 0.0), 1.45, mix(MUTED, TEXT, hover));
         }
-        let updates = self.updater.status();
-        if matches!(&updates, updater::UpdateStatus::Available(_)) {
-            p.circle_filled(center + vec2(10.0, -9.0), 2.7, GOLD_HI);
+        if has_update {
+            // Soft breathing notification lamp on the corner of the menu button
+            let pulse = ((ui.input(|i| i.time) * 2.8).sin() as f32 * 0.5 + 0.5).clamp(0.0, 1.0);
+            let lamp = center + vec2(11.0, -10.0);
+            p.circle_filled(lamp, 6.2 + 2.4 * pulse, GOLD_HI.gamma_multiply(0.14 + 0.22 * pulse));
+            p.circle_filled(lamp, 4.5, BG);
+            p.circle_filled(lamp, 3.2, Color32::from_rgb(255, 76, 86));
+            p.circle_filled(lamp + vec2(-0.8, -0.8), 1.0, Color32::from_white_alpha(190));
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(80));
         }
         if !open {
             return;
@@ -1996,7 +1949,7 @@ impl AdQuranApp {
         destination
     }
 
-    fn app_menu_updates(&self, ui: &mut egui::Ui, updates: updater::UpdateStatus) {
+    fn app_menu_updates(&mut self, ui: &mut egui::Ui, updates: updater::UpdateStatus) {
         use updater::UpdateStatus;
 
         let downloading = self.updater.downloading.load(Ordering::Relaxed);
@@ -2011,8 +1964,14 @@ impl AdQuranApp {
             "تحديثات البرنامج",
             15.5,
             TEXT,
-            width - 24.0,
+            width - 80.0,
         );
+        if matches!(&updates, UpdateStatus::Available(_)) {
+            let badge = Rect::from_center_size(pos2(hdr.left() + 30.0, hdr.center().y), vec2(40.0, 19.0));
+            ui.painter().rect_filled(badge, 9.5, GOLD.gamma_multiply(0.24));
+            ui.painter().rect_stroke(badge, 9.5, Stroke::new(1.0_f32, GOLD_HI.gamma_multiply(0.7)));
+            txt(ui.painter(), badge.center(), Align2::CENTER_CENTER, "جديد", 11.5, GOLD_HI, 36.0);
+        }
 
         let (headline, subtitle) = match &updates {
             UpdateStatus::Checking => (
@@ -2063,18 +2022,26 @@ impl AdQuranApp {
                     Stroke::new(2.2_f32, TEXT),
                 ));
             }
+            UpdateStatus::Available(_) if downloading => {
+                let phase = (ui.input(|i| i.time) * 4.0) as f32;
+                for (idx, dx) in [-10.0_f32, 0.0, 10.0].into_iter().enumerate() {
+                    let pulse = 0.35 + 0.65 * ((phase - idx as f32 * 0.9).sin() * 0.5 + 0.5);
+                    p.circle_filled(icon_c + vec2(dx, 0.0), 3.2, GOLD_HI.gamma_multiply(pulse));
+                }
+            }
             UpdateStatus::Available(_) => {
+                p.circle_filled(icon_c, 16.0, GOLD.gamma_multiply(0.18));
                 let stroke = Stroke::new(2.0_f32, GOLD_HI);
-                p.line_segment([icon_c - vec2(0.0, 9.0), icon_c + vec2(0.0, 4.0)], stroke);
+                p.line_segment([icon_c - vec2(0.0, 8.0), icon_c + vec2(0.0, 4.0)], stroke);
                 p.add(Shape::line(
                     vec![
-                        icon_c + vec2(-6.0, -1.5),
+                        icon_c + vec2(-5.5, -1.0),
                         icon_c + vec2(0.0, 4.5),
-                        icon_c + vec2(6.0, -1.5),
+                        icon_c + vec2(5.5, -1.0),
                     ],
                     stroke,
                 ));
-                p.line_segment([icon_c + vec2(-8.0, 9.0), icon_c + vec2(8.0, 9.0)], stroke);
+                p.line_segment([icon_c + vec2(-7.5, 8.5), icon_c + vec2(7.5, 8.5)], stroke);
             }
             UpdateStatus::Checking => {
                 let phase = (ui.input(|i| i.time) * 3.5) as f32;
@@ -2101,14 +2068,59 @@ impl AdQuranApp {
 
         match updates {
             UpdateStatus::Available(info) if !downloading => {
-                if app_menu_row(ui, "تحديث الآن", None, |p, c, _col| {
-                    let stroke = Stroke::new(1.5_f32, GOLD_HI);
-                    p.line_segment([c - vec2(0.0, 6.0), c + vec2(0.0, 3.0)], stroke);
-                    p.add(Shape::line(vec![c + vec2(-4.0, -1.0), c + vec2(0.0, 3.0), c + vec2(4.0, -1.0)], stroke));
-                    p.line_segment([c + vec2(-5.0, 6.0), c + vec2(5.0, 6.0)], stroke);
-                }) {
+                // Primary full-width update CTA button
+                let (btn_slot, _) = ui.allocate_exact_size(vec2(width, 38.0), Sense::hover());
+                let btn_rect = btn_slot.shrink2(vec2(10.0, 2.0));
+                let btn_resp = click(ui, btn_rect, "app_menu_update_now");
+                let bt = hov(ui, &btn_resp);
+                let bp = ui.painter();
+                bp.rect_filled(btn_rect, 11.0, mix(GOLD, GOLD_HI, bt));
+                txt(bp, btn_rect.center(), Align2::CENTER_CENTER, "تحديث الآن", 14.5, Color32::WHITE, btn_rect.width() - 16.0);
+                if btn_resp.clicked() {
                     self.updater.start_silent_update(info.download_url);
                 }
+
+                // Expandable release notes inside the menu
+                if !info.notes.is_empty() {
+                    ui.add_space(4.0);
+                    let toggle_lbl = if self.show_update_notes { "إخفاء ما الجديد" } else { "ما الجديد في هذا الإصدار؟" };
+                    let (t_slot, _) = ui.allocate_exact_size(vec2(width, 28.0), Sense::hover());
+                    let t_rect = t_slot.shrink2(vec2(10.0, 0.0));
+                    let t_resp = click(ui, t_rect, "app_menu_update_notes");
+                    let tt = hov(ui, &t_resp);
+                    ui.painter().rect_filled(t_rect, 9.0, Color32::from_white_alpha((12.0 * tt) as u8));
+                    txt(ui.painter(), t_rect.center(), Align2::CENTER_CENTER, toggle_lbl, 12.5, mix(MUTED, TEXT, tt), t_rect.width() - 12.0);
+                    if t_resp.clicked() {
+                        self.show_update_notes = !self.show_update_notes;
+                    }
+
+                    if self.show_update_notes {
+                        ui.add_space(4.0);
+                        let mut wrapped_items: Vec<Vec<String>> = Vec::new();
+                        let mut total_lines = 0usize;
+                        for note in info.notes.iter().take(5) {
+                            let lines = wrap_lines(ui.painter(), note, 12.0, width - 48.0, true);
+                            total_lines += lines.len().max(1);
+                            wrapped_items.push(lines);
+                        }
+                        let card_h = 16.0 + total_lines as f32 * 17.5 + (wrapped_items.len().saturating_sub(1)) as f32 * 5.0;
+                        let (n_slot, _) = ui.allocate_exact_size(vec2(width, card_h), Sense::hover());
+                        let n_rect = n_slot.shrink2(vec2(10.0, 0.0));
+                        let np = ui.painter();
+                        np.rect_filled(n_rect, 10.0, Color32::from_rgb(20, 17, 21));
+                        np.rect_stroke(n_rect, 10.0, Stroke::new(1.0_f32, Color32::from_white_alpha(12)));
+                        let mut y = n_rect.top() + 14.0;
+                        for lines in wrapped_items {
+                            np.circle_filled(pos2(n_rect.right() - 12.0, y), 2.5, GOLD_HI);
+                            for line in lines {
+                                txt(np, pos2(n_rect.right() - 22.0, y), Align2::RIGHT_CENTER, &line, 12.0, TEXT, n_rect.width() - 32.0);
+                                y += 17.5;
+                            }
+                            y += 5.0;
+                        }
+                    }
+                }
+                ui.add_space(4.0);
             }
             UpdateStatus::Unavailable => {
                 if app_menu_row(ui, "إعادة التحقق", None, |p, c, col| ic_search(p, c, 15.0, col)) {
@@ -2116,7 +2128,7 @@ impl AdQuranApp {
                 }
             }
             UpdateStatus::Checking | UpdateStatus::Available(_) => {
-                ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(120));
             }
             UpdateStatus::Current => {}
         }
