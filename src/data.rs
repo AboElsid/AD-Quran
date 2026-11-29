@@ -361,6 +361,30 @@ pub struct AppSettings {
     pub mushaf_size: f32,
     #[serde(default = "default_true")]
     pub show_now_panel: bool,
+    #[serde(default = "default_prayer_city")]
+    pub prayer_city: String,
+    #[serde(default = "default_prayer_country")]
+    pub prayer_country: String,
+    #[serde(default = "default_prayer_city_ar")]
+    pub prayer_city_ar: String,
+    #[serde(default = "default_prayer_method")]
+    pub prayer_method: u8,
+    #[serde(default)]
+    pub prayer_widget: bool,
+    #[serde(default)]
+    pub prayer_widget_top: bool,
+    #[serde(default)]
+    pub prayer_widget_compact: bool,
+    #[serde(default = "default_widget_opacity")]
+    pub prayer_widget_opacity: f32,
+    #[serde(default = "default_widget_pos")]
+    pub prayer_widget_x: f32,
+    #[serde(default = "default_widget_pos")]
+    pub prayer_widget_y: f32,
+    #[serde(default = "default_true")]
+    pub prayer_adhan_alert: bool,
+    #[serde(default)]
+    pub prayer_adhan_audio: bool,
 }
 
 fn default_true() -> bool { true }
@@ -368,6 +392,12 @@ fn default_surah() -> usize { 18 }
 fn default_eq() -> [f32; 6] { [0.0; 6] }
 fn default_zoom() -> f32 { 1.0 }
 fn default_mushaf_size() -> f32 { 32.0 }
+fn default_prayer_city() -> String { "Cairo".into() }
+fn default_prayer_country() -> String { "Egypt".into() }
+fn default_prayer_city_ar() -> String { "القاهرة، مصر".into() }
+fn default_prayer_method() -> u8 { 5 }
+fn default_widget_opacity() -> f32 { 0.88 }
+fn default_widget_pos() -> f32 { 40.0 }
 
 impl Default for AppSettings {
     fn default() -> Self {
@@ -383,6 +413,18 @@ impl Default for AppSettings {
             zoom: 1.0,
             mushaf_size: 32.0,
             show_now_panel: true,
+            prayer_city: default_prayer_city(),
+            prayer_country: default_prayer_country(),
+            prayer_city_ar: default_prayer_city_ar(),
+            prayer_method: default_prayer_method(),
+            prayer_widget: false,
+            prayer_widget_top: false,
+            prayer_widget_compact: false,
+            prayer_widget_opacity: default_widget_opacity(),
+            prayer_widget_x: 40.0,
+            prayer_widget_y: 40.0,
+            prayer_adhan_alert: true,
+            prayer_adhan_audio: false,
         }
     }
 }
