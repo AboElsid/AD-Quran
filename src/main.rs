@@ -674,16 +674,25 @@ impl AdQuranApp {
             self.discord.clear();
             return;
         }
+        let resolve_rpc_img = |src: &str, fallback: &str| -> String {
+            if let Some(key) = src.strip_prefix("builtin:") {
+                format!("https://raw.githubusercontent.com/AboElsid/AD-Quran/main/src/ui/portraits/{}.jpg", key)
+            } else if !src.is_empty() {
+                src.to_string()
+            } else {
+                fallback.to_string()
+            }
+        };
         match &self.track {
             Some(Track::Surah { rec_idx, num }) => {
                 let rec = &RECITERS[*rec_idx];
-                let img = if !rec.image.is_empty() && !rec.image.starts_with("builtin:") { rec.image } else { surah_cover(*num) };
-                self.discord.update(format!("سورة {}", SURAHS[*num - 1]), rec.name.to_string(), img.to_string());
+                let img = resolve_rpc_img(rec.image, surah_cover(*num));
+                self.discord.update(format!("سورة {}", SURAHS[*num - 1]), rec.name.to_string(), img);
             }
             Some(Track::PodcastEp { pod_idx, title, .. }) => {
                 let p = &PODCASTS[*pod_idx];
-                let img = if p.cover.starts_with("builtin:") { surah_cover(1) } else { p.cover };
-                self.discord.update(title.clone(), format!("{} · {}", p.speaker, p.title), img.to_string());
+                let img = resolve_rpc_img(p.cover, surah_cover(1));
+                self.discord.update(title.clone(), format!("{} · {}", p.speaker, p.title), img);
             }
             None => self.discord.clear(),
         }
