@@ -6,7 +6,7 @@ Fast, lightweight **100% Native Rust** Quran & Islamic Podcasts desktop player f
 - **114 Surahs** with 20 renowned reciters, portraits, and thematic Surah covers.
 - **Islamic Podcasts & Seerah Series** (Mustafa Hosny, Mohamed Hassan, Al-Shaarawy, Hazem Shoman, Ragheb Al-Sergany) with direct MP3 & RSS support.
 - **Offline Favorites:** Liking any Surah automatically caches it locally on your device for instant offline listening.
-- **Real-Time Old Audio Enhancer:** Live high-pass, low-pass, and soft-limiter filter to reduce tape hiss/rumble and boost vocal clarity.
+- **Real-Time Voice Enhancement:** Adaptive noise reduction, vocal EQ, and gentle leveling to clarify recitations and older recordings during playback.
 - **Morning & Evening Azkar** with interactive tap counters.
 - **Prayer Times:** Choose a city or use Windows location, then enable the next-prayer countdown beside the taskbar clock from the Prayer Times page.
 - **Discord Rich Presence (Optional):** Displays the current Surah/Episode and Reciter on Discord (can be toggled off anytime in Settings).

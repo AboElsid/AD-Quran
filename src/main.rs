@@ -35,7 +35,6 @@ use data::{
 
 const FONT_BYTES: &[u8] = include_bytes!("ui/font.ttf");
 const LOGO_SVG: &[u8] = include_bytes!("../quran-logo.svg");
-const GEOMETRIC_PATTERN: &[u8] = include_bytes!("ui/geometric-pattern.png");
 
 // ───────────────────────────── Palette ─────────────────────────────
 const BG: Color32 = Color32::from_rgb(9, 9, 11);
@@ -219,32 +218,6 @@ fn star8(p: &Painter, c: Pos2, s: f32, stroke: Stroke) {
         vec![pos2(c.x, c.y - d), pos2(c.x + d, c.y), pos2(c.x, c.y + d), pos2(c.x - d, c.y)],
         stroke,
     ));
-}
-
-fn paint_geometric_pattern(painter: &Painter, area: Rect, texture: egui::TextureId) {
-    let height = area.height().min(460.0);
-    let mut mesh = Mesh::with_texture(texture);
-    for (row, alpha) in [8, 4, 2, 1, 0].into_iter().enumerate() {
-        let offset = height * row as f32 / 4.0;
-        // Match the reference fade in display-space; linear white alpha renders much brighter here.
-        let color = Color32::from_rgba_premultiplied(alpha, alpha, alpha, alpha);
-        let y = area.top() + offset;
-        let v = offset / 146.0;
-        mesh.vertices.extend([
-            egui::epaint::Vertex {
-                pos: pos2(area.left(), y),
-                uv: pos2(-area.width() / 252.0, v),
-                color,
-            },
-            egui::epaint::Vertex { pos: pos2(area.right(), y), uv: pos2(0.0, v), color },
-        ]);
-        if row > 0 {
-            let i = (row as u32 - 1) * 2;
-            mesh.add_triangle(i, i + 1, i + 2);
-            mesh.add_triangle(i + 1, i + 3, i + 2);
-        }
-    }
-    painter.add(Shape::mesh(mesh));
 }
 
 fn arc(p: &Painter, c: Pos2, rad: f32, a0: f32, a1: f32, st: Stroke) {
@@ -435,22 +408,47 @@ fn pill_abs(ui: &mut egui::Ui, right: f32, cy: f32, label: &str, filled: bool, p
     (resp, rect.left())
 }
 
-/// Top-bar navigation item.
-fn nav_item(ui: &mut egui::Ui, right: f32, cy: f32, label: &str, active: bool, padding: f32) -> (egui::Response, f32) {
-    let p = ui.painter().clone();
-    let g = p.layout_no_wrap(a(label), FontId::proportional(15.0), TEXT);
-    let w = g.size().x + padding;
-    let rect = Rect::from_min_size(pos2(right - w, cy - 19.0), vec2(w, 38.0));
+fn nav_item(ui: &egui::Ui, rect: Rect, label: &str, active: bool) -> egui::Response {
     let resp = click(ui, rect, ("nav", label));
-    let t = hov(ui, &resp);
-    if active {
-        p.rect_filled(rect, 19.0, Color32::from_white_alpha(18));
-    } else {
-        p.rect_filled(rect, 19.0, Color32::from_white_alpha((12.0 * t) as u8));
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, true, active, label));
+    let hover = hov(ui, &resp).max(if resp.has_focus() { 1.0 } else { 0.0 });
+    let selected = ui.ctx().animate_bool_with_time(resp.id.with("selected"), active, 0.16);
+    let hover_fill = Color32::from_rgb(42, 36, 42).gamma_multiply(hover);
+    let selected_fill = mix(Color32::from_rgb(79, 31, 42), Color32::from_rgb(96, 37, 49), hover);
+    let fill = mix(hover_fill, selected_fill, selected);
+    let col = mix(mix(Color32::from_rgb(193, 186, 192), TEXT, hover), Color32::from_rgb(255, 221, 225), selected);
+    ui.painter().rect_filled(rect, rect.height() * 0.5, fill);
+    txt(ui.painter(), rect.center(), Align2::CENTER_CENTER, label, 15.0, col, rect.width());
+    resp
+}
+
+fn app_menu_row(
+    ui: &mut egui::Ui,
+    label: &str,
+    enabled: Option<bool>,
+    icon: impl FnOnce(&Painter, Pos2, Color32),
+) -> bool {
+    let (rect, _) = ui.allocate_exact_size(vec2(248.0, 38.0), Sense::hover());
+    let resp = click(ui, rect, ("app_menu_row", label));
+    resp.widget_info(|| match enabled {
+        Some(on) => egui::WidgetInfo::selected(egui::WidgetType::Checkbox, true, on, label),
+        None => egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label),
+    });
+    let hover = hov(ui, &resp).max(if resp.has_focus() { 1.0 } else { 0.0 });
+    let p = ui.painter();
+    p.rect_filled(rect, 10.0, Color32::from_rgb(55, 44, 52).gamma_multiply(hover));
+    let cy = rect.center().y;
+    let icon_pos = pos2(rect.right() - 20.0, cy);
+    icon(p, icon_pos, mix(MUTED, TEXT, hover));
+    txt(p, pos2(rect.right() - 39.0, cy), Align2::RIGHT_CENTER, label, 15.0, TEXT, 162.0);
+
+    if let Some(on) = enabled {
+        let track = Rect::from_center_size(pos2(rect.left() + 26.0, cy), vec2(30.0, 17.0));
+        let t = ui.ctx().animate_bool_with_time(resp.id.with("on"), on, 0.14);
+        p.rect_filled(track, 8.5, mix(Color32::from_rgb(71, 61, 69), WINE, t));
+        p.circle_filled(pos2(track.right() - 8.5 - 13.0 * t, cy), 5.5, mix(MUTED, GOLD_HI, t));
     }
-    let col = if active { TEXT } else { mix(MUTED, TEXT, t) };
-    txt(&p, rect.center(), Align2::CENTER_CENTER, label, 15.0, col, w);
-    (resp, rect.left())
+    resp.clicked()
 }
 
 /// Chip used for filters.
@@ -705,7 +703,6 @@ struct AdQuranApp {
     mushaf: mushaf::MushafRenderer,
     images: ImageStore,
     logo_tex: Option<egui::TextureHandle>,
-    pattern_tex: Option<egui::TextureHandle>,
     now_panel_override: Option<bool>,
     audio: AudioEngine,
     discord: discord::DiscordRpc,
@@ -770,15 +767,6 @@ impl AdQuranApp {
             resvg::render(&tree, ts, &mut pixmap.as_mut());
             Some(cc.egui_ctx.load_texture("ad_logo", egui::ColorImage::from_rgba_premultiplied([w as usize, h as usize], pixmap.data()), egui::TextureOptions::LINEAR))
         });
-        let pattern_tex = image::load_from_memory(GEOMETRIC_PATTERN).ok().map(|image| {
-            let rgba = image.into_rgba8();
-            let size = [rgba.width() as usize, rgba.height() as usize];
-            cc.egui_ctx.load_texture(
-                "geometric_pattern",
-                egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw()),
-                egui::TextureOptions::LINEAR_REPEAT,
-            )
-        });
         let settings = load_settings();
         let prayer_city_buf = settings.prayer_city.clone();
         let prayer_country_buf = settings.prayer_country.clone();
@@ -809,7 +797,6 @@ impl AdQuranApp {
             mushaf: mushaf::MushafRenderer::new(),
             images: ImageStore::new(),
             logo_tex,
-            pattern_tex,
             now_panel_override: None,
             audio,
             discord: discord::DiscordRpc::new("1576038189687246965"),
@@ -1612,7 +1599,7 @@ impl eframe::App for AdQuranApp {
         // Main content
         let is_lyrics_view = self.view == View::Lyrics;
         let panel_bg = if is_lyrics_view { Color32::from_rgb(44, 22, 34) } else { SURFACE };
-        egui::CentralPanel::default().frame(egui::Frame::none().fill(panel_bg).inner_margin(Margin { left: 30.0, right: 30.0, top: 4.0, bottom: 0.0 })).show(ctx, |ui| {
+        egui::CentralPanel::default().frame(egui::Frame::none().fill(panel_bg).inner_margin(Margin { left: 30.0, right: 30.0, top: 10.0, bottom: 0.0 })).show(ctx, |ui| {
             let full = ctx.available_rect();
             let p = ui.painter();
             if is_lyrics_view {
@@ -1626,21 +1613,6 @@ impl eframe::App for AdQuranApp {
                 m.add_triangle(0, 1, 2);
                 m.add_triangle(1, 3, 2);
                 p.add(Shape::mesh(m));
-            } else {
-                let glow = Rect::from_min_size(full.min, vec2(full.width(), 360.0_f32.min(full.height())));
-                let (c0, c1) = (mix(SURFACE, WINE, 0.14), SURFACE);
-                let mut m = Mesh::default();
-                m.colored_vertex(glow.left_top(), c0);
-                m.colored_vertex(glow.right_top(), c0);
-                m.colored_vertex(glow.left_bottom(), c1);
-                m.colored_vertex(glow.right_bottom(), c1);
-                m.add_triangle(0, 1, 2);
-                m.add_triangle(1, 3, 2);
-                p.add(Shape::mesh(m));
-
-                if let Some(pattern) = &self.pattern_tex {
-                    paint_geometric_pattern(p, full, pattern.id());
-                }
             }
 
             let key = self.view_key();
@@ -1669,8 +1641,7 @@ impl eframe::App for AdQuranApp {
                 ui.add_space(8.0);
             }
             // Auto-update banner (only shown when a newer GitHub Release exists)
-            let upd = self.updater.available.lock().ok().and_then(|g| g.clone());
-            if let Some(info) = upd {
+            if let updater::UpdateStatus::Available(info) = self.updater.status() {
                 let has_notes = !info.notes.is_empty();
                 let is_dl = self.updater.downloading.load(Ordering::Relaxed);
                 let banner_h = if has_notes && !is_dl { 62.0 } else { 46.0 };
@@ -1776,125 +1747,396 @@ impl eframe::App for AdQuranApp {
 impl AdQuranApp {
     fn top_bar(&mut self, ctx: &egui::Context) {
         egui::TopBottomPanel::top("topbar")
-            .exact_height(70.0)
-            .frame(egui::Frame::none().fill(BG).inner_margin(Margin::symmetric(24.0, 0.0)))
+            .exact_height(58.0)
+            .show_separator_line(false)
+            .frame(egui::Frame::none().fill(BG).inner_margin(Margin::symmetric(26.0, 0.0)))
             .show(ctx, |ui| {
-                let rect = ui.max_rect();
-                let p = ui.painter().clone();
-                let cy = rect.center().y;
-
-                // Frameless window drag & double-click to maximize on empty topbar space
-                let drag_resp = ui.interact(rect, ui.id().with("tb_drag"), Sense::click_and_drag());
+                let row = ui.max_rect();
+                let cy = row.center().y;
+                let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+                let drag_resp = ui.interact(row, ui.id().with("tb_drag"), Sense::click_and_drag());
                 if drag_resp.double_clicked() {
-                    let is_max = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!is_max));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
                 } else if drag_resp.drag_started_by(egui::PointerButton::Primary) {
                     ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
                 }
 
-                // Custom window buttons (far left, RTL-friendly)
-                let btn_sz = vec2(36.0, 30.0);
-                let close_r = Rect::from_center_size(pos2(rect.left() + 18.0, cy), btn_sz);
-                let max_r = Rect::from_center_size(pos2(rect.left() + 58.0, cy), btn_sz);
-                let min_r = Rect::from_center_size(pos2(rect.left() + 98.0, cy), btn_sz);
-
-                let c_resp = click(ui, close_r, ("wb", 0));
-                let m_resp = click(ui, max_r, ("wb", 1));
-                let n_resp = click(ui, min_r, ("wb", 2));
-
-                let ct = hov(ui, &c_resp);
-                p.rect_filled(close_r, 8.0, Color32::from_rgba_unmultiplied(232, 17, 35, (230.0 * ct) as u8));
-                let cc = mix(MUTED, Color32::WHITE, ct);
-                p.line_segment([close_r.center() + vec2(-5.0, -5.0), close_r.center() + vec2(5.0, 5.0)], Stroke::new(1.5, cc));
-                p.line_segment([close_r.center() + vec2(5.0, -5.0), close_r.center() + vec2(-5.0, 5.0)], Stroke::new(1.5, cc));
-                if c_resp.clicked() {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                    ctx.request_repaint();
-                }
-                #[cfg(windows)]
-                if self.settings.close_to_tray {
-                    c_resp.on_hover_text(a("إخفاء البرنامج بجوار ساعة ويندوز"));
-                }
-
-                let mt = hov(ui, &m_resp);
-                p.rect_filled(max_r, 8.0, Color32::from_white_alpha((26.0 * mt) as u8));
-                p.rect_stroke(Rect::from_center_size(max_r.center(), Vec2::splat(10.0)), 1.5, Stroke::new(1.4, mix(MUTED, TEXT, mt)));
-                if m_resp.clicked() {
-                    let is_max = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!is_max));
-                }
-
-                let nt = hov(ui, &n_resp);
-                p.rect_filled(min_r, 8.0, Color32::from_white_alpha((26.0 * nt) as u8));
-                p.line_segment([min_r.center() + vec2(-5.5, 0.0), min_r.center() + vec2(5.5, 0.0)], Stroke::new(1.5, mix(MUTED, TEXT, nt)));
-                if n_resp.clicked() { ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true)); }
-
-                // Custom AD Quran logo
-                let emblem_r = Rect::from_center_size(pos2(rect.right() - 20.0, cy), Vec2::splat(40.0));
+                self.top_window_controls(ui, pos2(row.left(), cy), maximized);
+                let emblem_r = Rect::from_center_size(pos2(row.right() - 18.0, cy), Vec2::splat(36.0));
                 if let Some(tex) = &self.logo_tex {
                     egui::Image::new((tex.id(), tex.size_vec2()))
                         .fit_to_exact_size(emblem_r.size())
                         .rounding(Rounding::same(10.0))
                         .paint_at(ui, emblem_r);
                 }
-                let logo = txt(&p, pos2(emblem_r.left() - 10.0, cy), Align2::RIGHT_CENTER, "القرآن", 19.0, TEXT, 120.0);
-                let mut right = logo.left() - 14.0;
-
-                let sections = [
-                    ("الرئيسية", View::Home, matches!(self.view, View::Home)),
-                    ("القراء", View::Reciters, matches!(self.view, View::Reciters | View::Reciter(_))),
-                    ("مواقيت الصلاة", View::Prayer, matches!(self.view, View::Prayer)),
-                    ("بودكاست وقصص", View::Podcasts, matches!(self.view, View::Podcasts | View::Podcast(_))),
-                    ("أذكار", View::Azkar, matches!(self.view, View::Azkar)),
-                    ("الإعدادات", View::Settings, matches!(self.view, View::Settings | View::Privacy)),
-                ];
-                let search_left = rect.left() + 132.0;
-                let labels_width: f32 = sections.iter().map(|(label, _, _)| {
-                    p.layout_no_wrap(a(label), FontId::proportional(15.0), TEXT).size().x
-                }).sum();
-                let padding = ((right - search_left - 145.0 - labels_width - 36.0) / sections.len() as f32).clamp(8.0, 32.0);
-                for (label, view, active) in sections {
-                    let (resp, left) = nav_item(ui, right, cy, label, active, padding);
-                    if resp.clicked() {
-                        self.search.clear();
-                        self.view = view;
+                let brand = txt(ui.painter(), pos2(emblem_r.left() - 9.0, cy), Align2::RIGHT_CENTER,
+                    "القرآن", 19.0, TEXT, 100.0);
+                let menu_center = pos2(brand.left() - 29.0, cy);
+                let sections = self.header_sections();
+                let widths = sections.each_ref().map(|(label, _, _)| {
+                    ui.painter().layout_no_wrap(a(label), FontId::proportional(15.0), TEXT).size().x + 20.0
+                });
+                let nav_gap = 4.0;
+                let nav_width = widths.iter().sum::<f32>() + nav_gap * (sections.len() - 1) as f32;
+                let nav_right = menu_center.x - 29.0;
+                let search_start = row.left() + 118.0;
+                let compact = nav_right - nav_width - 14.0 < search_start + 172.0;
+                let search_end = if compact { nav_right } else { nav_right - nav_width - 14.0 };
+                let search_width = (search_end - search_start).clamp(0.0, 420.0);
+                if search_width >= 64.0 {
+                    let half = search_width * 0.5;
+                    let left = (row.center().x - half).min(search_end - search_width).max(search_start);
+                    let cx = left + half;
+                    self.top_search(ui, Rect::from_center_size(pos2(cx, cy), vec2(search_width, 38.0)));
+                }
+                if !compact {
+                    let mut right = nav_right;
+                    for ((label, view, active), width) in sections.into_iter().zip(widths) {
+                        let rect = Rect::from_min_size(pos2(right - width, cy - 16.0), vec2(width, 32.0));
+                        if nav_item(ui, rect, label, active).clicked() {
+                            self.search.clear();
+                            self.view = view;
+                        }
+                        right = rect.left() - nav_gap;
                     }
-                    right = left - 6.0;
                 }
-
-                // search (shifted right of window buttons)
-                let sw = (rect.width() * 0.30).min(400.0).min((right - search_left - 10.0).max(64.0));
-                let srect = Rect::from_center_size(pos2(rect.left() + 132.0 + sw / 2.0, cy), vec2(sw, 42.0));
-                let focus_id = ui.id().with("search_box");
-                let focused = ui.memory(|m| m.has_focus(focus_id));
-                p.rect_filled(srect, 22.0, CARD);
-                p.rect_stroke(srect, 22.0, Stroke::new(1.0_f32, if focused { GOLD.gamma_multiply(0.8) } else { Color32::from_white_alpha(14) }));
-                ic_search(&p, pos2(srect.right() - 24.0, cy), 20.0, if focused { GOLD } else { MUTED });
-                let inner = Rect::from_min_max(pos2(srect.left() + 18.0, srect.top() + 6.0), pos2(srect.right() - 46.0, srect.bottom() - 6.0));
-                let resp = ui.put(
-                    inner,
-                    egui::TextEdit::singleline(&mut self.search)
-                        .id(focus_id)
-                        .frame(false)
-                        .font(FontId::proportional(15.0))
-                        .text_color(Color32::TRANSPARENT)
-                        .horizontal_align(Align::Max)
-                        .vertical_align(Align::Center)
-                        .hint_text(egui::RichText::new(a("ابحث عن قارئ أو سورة...")).color(MUTED))
-                        .desired_width(inner.width()),
-                );
-                if !self.search.is_empty() {
-                    txt(&p, pos2(inner.right(), cy), Align2::RIGHT_CENTER, &self.search, 15.0, TEXT, inner.width());
-                }
-                if resp.changed() {
-                    self.view = if self.search.trim().is_empty() { View::Home } else { View::Search };
-                }
+                self.top_app_menu(ui, menu_center, compact);
             });
+    }
+
+    fn top_app_menu(&mut self, ui: &egui::Ui, center: Pos2, compact: bool) {
+        let popup_id = ui.id().with("app_menu");
+        let rect = Rect::from_center_size(center, Vec2::splat(34.0));
+        let trigger = click(ui, rect, "app_menu_trigger").on_hover_text(a("قائمة البرنامج"));
+        if trigger.clicked() {
+            ui.memory_mut(|m| m.toggle_popup(popup_id));
+        }
+        let open = ui.memory(|m| m.is_popup_open(popup_id));
+        trigger.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, true, open, "قائمة البرنامج"));
+        let hover = hov(ui, &trigger).max(if trigger.has_focus() || open { 1.0 } else { 0.0 });
+        let p = ui.painter();
+        let fill = if open { Color32::from_rgb(55, 30, 39) } else { CARD_HI };
+        p.rect_filled(rect, 11.0, fill.gamma_multiply(hover));
+        for offset in [-5.0, 0.0, 5.0] {
+            p.circle_filled(center + vec2(offset, 0.0), 1.45, mix(MUTED, TEXT, hover));
+        }
+        let updates = self.updater.status();
+        if matches!(&updates, updater::UpdateStatus::Available(_)) {
+            p.circle_filled(center + vec2(10.0, -9.0), 2.7, GOLD_HI);
+        }
+        if !open {
+            return;
+        }
+
+        let anchor = rect.right_bottom() + vec2(0.0, 12.0);
+        let max_height = (ui.ctx().screen_rect().bottom() - anchor.y - 26.0).max(80.0);
+        let popup = egui::Area::new(popup_id)
+            .kind(egui::UiKind::Popup)
+            .order(egui::Order::Foreground)
+            .pivot(Align2::RIGHT_TOP)
+            .fixed_pos(anchor)
+            .default_width(264.0)
+            .show(ui.ctx(), |ui| {
+                egui::Frame::none()
+                    .fill(Color32::from_rgb(27, 23, 27))
+                    .stroke(Stroke::new(1.0_f32, Color32::from_white_alpha(16)))
+                    .rounding(Rounding::same(14.0))
+                    .inner_margin(Margin::same(8.0))
+                    .shadow(Shadow { offset: vec2(0.0, 10.0), blur: 28.0, spread: 0.0,
+                        color: Color32::from_black_alpha(130) })
+                    .show(ui, |ui| {
+                        egui::ScrollArea::vertical().max_height(max_height).auto_shrink([true, true])
+                            .show(ui, |ui| self.app_menu_content(ui, compact, updates)).inner
+                    }).inner
+            });
+
+        if let Some(view) = popup.inner {
+            self.search.clear();
+            self.view = view;
+            ui.memory_mut(|m| m.close_popup());
+        } else if ui.input(|i| i.key_pressed(egui::Key::Escape))
+            || (trigger.clicked_elsewhere() && popup.response.clicked_elsewhere())
+        {
+            ui.memory_mut(|m| m.close_popup());
+        }
+    }
+
+    fn app_menu_content(&mut self, ui: &mut egui::Ui, compact: bool, updates: updater::UpdateStatus) -> Option<View> {
+        ui.spacing_mut().item_spacing.y = 2.0;
+        let enhance = self.settings.enhance;
+        if app_menu_row(ui, "تنقية الصوت", Some(enhance), |p, c, col| {
+            ic_sparkle(p, c, 17.0, if enhance { GOLD_HI } else { col }, enhance);
+        }) {
+            self.set_audio_enhancement(!enhance);
+        }
+        ui.add_space(4.0);
+
+        let mut destination = None;
+        if app_menu_row(ui, "المفضلة", None, |p, c, col| ic_heart(p, c, 16.0, col, false)) {
+            destination = Some(View::Liked);
+        }
+        if app_menu_row(ui, "الإعدادات", None, |p, c, col| {
+            for (y, x) in [(-4.0, -2.0), (0.0, 3.0), (4.0, -1.0)] {
+                p.line_segment([c + vec2(-6.0, y), c + vec2(6.0, y)], Stroke::new(1.25_f32, col));
+                p.circle_filled(c + vec2(x, y), 1.7, col);
+            }
+        }) {
+            destination = Some(View::Settings);
+        }
+        if app_menu_row(ui, "الخصوصية والأمان", None, |p, c, col| {
+            let stroke = Stroke::new(1.25_f32, col);
+            let body = Rect::from_center_size(c + vec2(0.0, 2.5), vec2(12.0, 8.0));
+            p.rect_stroke(body, 2.0, stroke);
+            arc(p, c - vec2(0.0, 1.5), 3.6, 180.0, 360.0, stroke);
+        }) {
+            destination = Some(View::Privacy);
+        }
+
+        ui.add_space(6.0);
+        let (sep, _) = ui.allocate_exact_size(vec2(248.0, 1.0), Sense::hover());
+        ui.painter().rect_filled(sep, 0.0, Color32::from_white_alpha(20));
+        ui.add_space(6.0);
+        self.app_menu_updates(ui, updates);
+        if compact {
+            ui.add_space(6.0);
+            let (sep2, _) = ui.allocate_exact_size(vec2(248.0, 1.0), Sense::hover());
+            ui.painter().rect_filled(sep2, 0.0, Color32::from_white_alpha(20));
+            ui.add_space(6.0);
+            let (title, _) = ui.allocate_exact_size(vec2(248.0, 24.0), Sense::hover());
+            txt(ui.painter(), title.right_center() - vec2(13.0, 0.0), Align2::RIGHT_CENTER,
+                "الأقسام", 14.0, MUTED, title.width() - 26.0);
+            for (label, view, _) in self.header_sections() {
+                if app_menu_row(ui, label, None, |p, c, col| {
+                    p.add(Shape::line(vec![c + vec2(2.0, -4.0), c + vec2(-2.0, 0.0), c + vec2(2.0, 4.0)],
+                        Stroke::new(1.4_f32, col)));
+                }) {
+                    destination = Some(view);
+                }
+            }
+        }
+        destination
+    }
+
+    fn app_menu_updates(&self, ui: &mut egui::Ui, updates: updater::UpdateStatus) {
+        use updater::UpdateStatus;
+
+        let downloading = self.updater.downloading.load(Ordering::Relaxed);
+        let width = 248.0;
+
+        // Section heading (Spotify "Your Updates" style, RTL)
+        let (hdr, _) = ui.allocate_exact_size(vec2(width, 28.0), Sense::hover());
+        txt(
+            ui.painter(),
+            pos2(hdr.right() - 12.0, hdr.center().y),
+            Align2::RIGHT_CENTER,
+            "تحديثات البرنامج",
+            15.5,
+            TEXT,
+            width - 24.0,
+        );
+
+        let (headline, subtitle) = match &updates {
+            UpdateStatus::Checking => (
+                "جارٍ التحقق من التحديثات…".to_string(),
+                format!("الإصدار الحالي {} — يتم الفحص الآن.", env!("CARGO_PKG_VERSION")),
+            ),
+            UpdateStatus::Current => (
+                "أنت على آخر إصدار".to_string(),
+                format!(
+                    "الإصدار {} — ستظهر هنا إشعارات التحديثات الجديدة فور توفرها.",
+                    env!("CARGO_PKG_VERSION")
+                ),
+            ),
+            UpdateStatus::Available(info) if downloading => (
+                format!("جارٍ تحميل الإصدار {}", info.version),
+                "سيتم التثبيت تلقائياً فور اكتمال التحميل.".to_string(),
+            ),
+            UpdateStatus::Available(info) => (
+                format!("الإصدار {} متاح الآن", info.version),
+                info.notes
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| "يتوفر إصدار جديد من AD Quran جاهز للتثبيت.".to_string()),
+            ),
+            UpdateStatus::Unavailable => (
+                "تعذّر التحقق من التحديثات".to_string(),
+                "تحقق من اتصال الإنترنت ثم أعد المحاولة.".to_string(),
+            ),
+        };
+
+        let sub_lines = wrap_lines(ui.painter(), &subtitle, 12.5, width - 36.0, true);
+        let sub_count = sub_lines.len().min(3);
+        let body_h = 68.0 + sub_count as f32 * 18.0 + 10.0;
+        let (rect, _) = ui.allocate_exact_size(vec2(width, body_h), Sense::hover());
+        let p = ui.painter();
+        let cx = rect.center().x;
+
+        // Centered status icon
+        let icon_c = pos2(cx, rect.top() + 24.0);
+        match &updates {
+            UpdateStatus::Current => {
+                p.add(Shape::line(
+                    vec![
+                        icon_c + vec2(-10.0, 0.5),
+                        icon_c + vec2(-2.5, 8.0),
+                        icon_c + vec2(11.0, -7.0),
+                    ],
+                    Stroke::new(2.2_f32, TEXT),
+                ));
+            }
+            UpdateStatus::Available(_) => {
+                let stroke = Stroke::new(2.0_f32, GOLD_HI);
+                p.line_segment([icon_c - vec2(0.0, 9.0), icon_c + vec2(0.0, 4.0)], stroke);
+                p.add(Shape::line(
+                    vec![
+                        icon_c + vec2(-6.0, -1.5),
+                        icon_c + vec2(0.0, 4.5),
+                        icon_c + vec2(6.0, -1.5),
+                    ],
+                    stroke,
+                ));
+                p.line_segment([icon_c + vec2(-8.0, 9.0), icon_c + vec2(8.0, 9.0)], stroke);
+            }
+            UpdateStatus::Checking => {
+                let phase = (ui.input(|i| i.time) * 3.5) as f32;
+                for (idx, dx) in [-9.0_f32, 0.0, 9.0].into_iter().enumerate() {
+                    let pulse = 0.45 + 0.55 * ((phase - idx as f32 * 0.9).sin() * 0.5 + 0.5);
+                    p.circle_filled(icon_c + vec2(dx, 0.0), 2.8, MUTED.gamma_multiply(pulse));
+                }
+            }
+            UpdateStatus::Unavailable => {
+                p.circle_stroke(icon_c, 9.5, Stroke::new(1.7_f32, MUTED));
+                p.line_segment([icon_c - vec2(0.0, 4.5), icon_c + vec2(0.0, 1.0)], Stroke::new(1.8_f32, MUTED));
+                p.circle_filled(icon_c + vec2(0.0, 4.8), 1.3, MUTED);
+            }
+        }
+
+        // Centered headline
+        txt(p, pos2(cx, rect.top() + 52.0), Align2::CENTER_CENTER, &headline, 15.0, TEXT, width - 24.0);
+
+        // Centered wrapped subtitle
+        for (i, line) in sub_lines.iter().take(sub_count).enumerate() {
+            let y = rect.top() + 74.0 + i as f32 * 18.0;
+            txt(p, pos2(cx, y), Align2::CENTER_CENTER, line, 12.5, MUTED, width - 28.0);
+        }
+
+        match updates {
+            UpdateStatus::Available(info) if !downloading => {
+                if app_menu_row(ui, "تحديث الآن", None, |p, c, _col| {
+                    let stroke = Stroke::new(1.5_f32, GOLD_HI);
+                    p.line_segment([c - vec2(0.0, 6.0), c + vec2(0.0, 3.0)], stroke);
+                    p.add(Shape::line(vec![c + vec2(-4.0, -1.0), c + vec2(0.0, 3.0), c + vec2(4.0, -1.0)], stroke));
+                    p.line_segment([c + vec2(-5.0, 6.0), c + vec2(5.0, 6.0)], stroke);
+                }) {
+                    self.updater.start_silent_update(info.download_url);
+                }
+            }
+            UpdateStatus::Unavailable => {
+                if app_menu_row(ui, "إعادة التحقق", None, |p, c, col| ic_search(p, c, 15.0, col)) {
+                    self.updater.check_for_updates();
+                }
+            }
+            UpdateStatus::Checking | UpdateStatus::Available(_) => {
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
+            }
+            UpdateStatus::Current => {}
+        }
+    }
+
+    fn set_audio_enhancement(&mut self, enabled: bool) {
+        self.settings.enhance = enabled;
+        self.audio.enhance.store(enabled, Ordering::SeqCst);
+        save_settings(&self.settings);
+    }
+
+    fn top_window_controls(&self, ui: &egui::Ui, left: Pos2, maximized: bool) {
+        let p = ui.painter();
+        let close_label = if cfg!(windows) && self.settings.close_to_tray {
+            "إخفاء البرنامج بجوار ساعة ويندوز"
+        } else {
+            "إغلاق النافذة"
+        };
+        let maximize_label = if maximized { "استعادة حجم النافذة" } else { "تكبير النافذة" };
+        for (index, (label, command)) in [
+            (close_label, egui::ViewportCommand::Close),
+            (maximize_label, egui::ViewportCommand::Maximized(!maximized)),
+            ("تصغير النافذة", egui::ViewportCommand::Minimized(true)),
+        ].into_iter().enumerate() {
+            let c = left + vec2(19.0 + index as f32 * 34.0, 0.0);
+            let rect = Rect::from_center_size(c, vec2(32.0, 28.0));
+            let resp = click(ui, rect, ("wb", index)).on_hover_text(a(label));
+            resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
+            let hover = hov(ui, &resp).max(if resp.has_focus() { 1.0 } else { 0.0 });
+            let highlight = if index == 0 { Color32::from_rgb(103, 28, 37) } else { CARD_HI };
+            p.rect_filled(rect, 8.0, highlight.gamma_multiply(hover));
+            let stroke = Stroke::new(1.4_f32, mix(MUTED, TEXT, hover));
+            match index {
+                0 => {
+                    p.line_segment([c - vec2(4.0, 4.0), c + vec2(4.0, 4.0)], stroke);
+                    p.line_segment([c + vec2(-4.0, 4.0), c + vec2(4.0, -4.0)], stroke);
+                }
+                1 if maximized => {
+                    p.add(Shape::line(vec![c + vec2(-2.0, -4.5), c + vec2(4.5, -4.5), c + vec2(4.5, 2.0)], stroke));
+                    p.rect_stroke(Rect::from_center_size(c + vec2(-1.5, 1.5), Vec2::splat(7.0)), 1.0, stroke);
+                }
+                1 => { p.rect_stroke(Rect::from_center_size(c, Vec2::splat(9.0)), 1.5, stroke); }
+                _ => { p.line_segment([c - vec2(5.0, 0.0), c + vec2(5.0, 0.0)], stroke); }
+            }
+            if resp.clicked() {
+                ui.ctx().send_viewport_cmd(command);
+            }
+        }
+    }
+
+    fn top_search(&mut self, ui: &mut egui::Ui, rect: Rect) {
+        let focus_id = ui.id().with("search_box");
+        let focused = ui.memory(|m| m.has_focus(focus_id));
+        let focus = ui.ctx().animate_bool_with_time(focus_id.with("focus"), focused, 0.14);
+        let hover = ui.ctx().animate_bool_with_time(
+            focus_id.with("hover"), ui.rect_contains_pointer(rect), 0.14,
+        );
+        let surface = mix(Color32::from_rgb(25, 24, 28), CARD_HI, hover);
+        let surface = mix(surface, Color32::from_rgb(38, 28, 33), focus);
+        ui.painter().rect_filled(rect, 15.0, surface);
+        let icon = pos2(rect.right() - 22.0, rect.center().y);
+        ic_search(ui.painter(), icon, 18.0, mix(MUTED, GOLD_HI, focus));
+
+        let icon_rect = Rect::from_center_size(icon, vec2(34.0, rect.height()));
+        if click(ui, icon_rect, "focus_top_search").clicked() {
+            ui.memory_mut(|m| m.request_focus(focus_id));
+        }
+        let inner = Rect::from_min_max(rect.min + vec2(15.0, 4.0), rect.max - vec2(42.0, 4.0));
+        let resp = ui.put(inner, egui::TextEdit::singleline(&mut self.search)
+            .id(focus_id)
+            .frame(false)
+            .font(FontId::proportional(15.0))
+            .text_color(Color32::TRANSPARENT)
+            .horizontal_align(Align::Max)
+            .vertical_align(Align::Center)
+            .hint_text(egui::RichText::new(a("ابحث عن قارئ أو سورة...")).color(MUTED))
+            .desired_width(inner.width()));
+        if !self.search.is_empty() {
+            txt(ui.painter(), inner.right_center(), Align2::RIGHT_CENTER, &self.search, 15.0, TEXT, inner.width());
+        }
+        if resp.changed() {
+            self.view = if self.search.trim().is_empty() { View::Home } else { View::Search };
+        }
+    }
+
+    fn header_sections(&self) -> [(&'static str, View, bool); 5] {
+        [
+            ("الرئيسية", View::Home, matches!(self.view, View::Home)),
+            ("القراء", View::Reciters, matches!(self.view, View::Reciters | View::Reciter(_))),
+            ("مواقيت الصلاة", View::Prayer, matches!(self.view, View::Prayer)),
+            ("بودكاست وقصص", View::Podcasts, matches!(self.view, View::Podcasts | View::Podcast(_))),
+            ("أذكار", View::Azkar, matches!(self.view, View::Azkar)),
+        ]
     }
 
     fn rail(&mut self, ctx: &egui::Context) {
         egui::SidePanel::right("rail")
             .exact_width(86.0)
+            .show_separator_line(false)
             .frame(egui::Frame::none().fill(BG).inner_margin(Margin::symmetric(15.0, 8.0)))
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical().scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).auto_shrink([false, false]).show(ui, |ui| {
@@ -1962,6 +2204,7 @@ impl AdQuranApp {
         }
         egui::SidePanel::left("now_panel")
             .exact_width(330.0)
+            .show_separator_line(false)
             .frame(egui::Frame::none().fill(BG).inner_margin(Margin::symmetric(22.0, 10.0)))
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical()
@@ -2258,9 +2501,7 @@ impl AdQuranApp {
                 });
                 let r = r.on_hover_text(a(if enh { "تنقية الصوت: مفعّلة" } else { "تنقية الصوت: متوقفة" }));
                 if r.clicked() {
-                    self.settings.enhance = !self.settings.enhance;
-                    self.audio.enhance.store(self.settings.enhance, Ordering::SeqCst);
-                    save_settings(&self.settings);
+                    self.set_audio_enhancement(!enh);
                 }
                 let lyrics_on = self.view == View::Lyrics;
                 let r = icon_btn(ui, pos2(cx + 158.0, cy1), 36.0, "pl_lyrics", |p, c, t| {
@@ -2846,9 +3087,8 @@ impl AdQuranApp {
                 if flat_toggle(ui, "التشغيل التلقائي", "تشغيل السورة أو الحلقة التالية تلقائياً عند انتهاء الحالية", &mut self.settings.autoplay) {
                     save_settings(&self.settings);
                 }
-                if flat_toggle(ui, "تنقية الصوت وإزالة الضوضاء", "عزل الوشّ والهمهمة وتوضيح الصوت البشري لحظياً", &mut self.settings.enhance) {
-                    self.audio.enhance.store(self.settings.enhance, Ordering::SeqCst);
-                    save_settings(&self.settings);
+                if flat_toggle(ui, "تنقية الصوت وإزالة الضوضاء", "تقليل الوشّ والهمهمة وإبراز تفاصيل الصوت أثناء التشغيل", &mut self.settings.enhance) {
+                    self.set_audio_enhancement(self.settings.enhance);
                 }
                 if flat_toggle(ui, "الصوت الأحادي (Mono Audio)", "دمج القناتين اليمنى واليسرى معاً — مثالي للاستماع بسماعة واحدة", &mut self.settings.mono) {
                     self.audio.mono.store(self.settings.mono, Ordering::SeqCst);

@@ -5,6 +5,8 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use rodio::{Decoder, OutputStream, OutputStreamHandle, Sink, Source};
 
+mod denoise;
+
 /// Minimum bytes to buffer before starting playback (~64 KB ≈ 2–4 seconds of MP3).
 const PREBUFFER_BYTES: usize = 64 * 1024;
 
@@ -186,22 +188,6 @@ impl Biquad {
         }
     }
 
-    fn lowpass(sr: f32, fc: f32, q: f32) -> Self {
-        let w0 = 2.0 * std::f32::consts::PI * (fc / sr).clamp(0.0005, 0.45);
-        let cos_w = w0.cos();
-        let alpha = w0.sin() / (2.0 * q);
-        let a0 = 1.0 + alpha;
-        Self {
-            b0: ((1.0 - cos_w) * 0.5) / a0,
-            b1: (1.0 - cos_w) / a0,
-            b2: ((1.0 - cos_w) * 0.5) / a0,
-            a1: (-2.0 * cos_w) / a0,
-            a2: (1.0 - alpha) / a0,
-            z1: 0.0,
-            z2: 0.0,
-        }
-    }
-
     fn peaking(sr: f32, fc: f32, q: f32, gain_db: f32) -> Self {
         let a = 10.0_f32.powf(gain_db / 40.0);
         let w0 = 2.0 * std::f32::consts::PI * (fc / sr).clamp(0.0005, 0.45);
@@ -233,101 +219,89 @@ impl Biquad {
     }
 }
 
-#[derive(Clone, Copy)]
-struct ChannelDsp {
-    hp1: Biquad,
-    hp2: Biquad,
+struct VoiceFinish {
+    rumble: Biquad,
+    boxiness: Biquad,
     presence: Biquad,
-    lp: Biquad,
-    atk_fast: f32,
-    rel_fast: f32,
-    gate_atk: f32,
-    gate_rel: f32,
-    comp_c: f32,
-    env_fast: f32,
-    noise_floor: f32,
-    gate_gain: f32,
-    comp_env: f32,
+    attack: f32,
+    release: f32,
+    envelope: f32,
+    pause_attack: f32,
+    pause_release: f32,
+    reference_decay: f32,
+    speech_reference: f32,
+    pause_envelope: f32,
+    pause_gain: f32,
 }
 
-impl ChannelDsp {
+impl VoiceFinish {
     fn new(sr: f32) -> Self {
         Self {
-            // 4th-order High-Pass @ 105 Hz: strongly cuts 50/60 Hz AC hum & mic rumble
-            hp1: Biquad::highpass(sr, 105.0, 0.707),
-            hp2: Biquad::highpass(sr, 105.0, 0.707),
-            // Voice clarity boost @ 2.8 kHz (+3.5 dB)
-            presence: Biquad::peaking(sr, 2800.0, 1.1, 3.5),
-            // 2nd-order Low-Pass @ 5.8 kHz: cuts cassette hiss & static
-            lp: Biquad::lowpass(sr, 5800.0, 0.707),
-            atk_fast: (-1.0 / (0.004 * sr)).exp(),
-            rel_fast: (-1.0 / (0.045 * sr)).exp(),
-            gate_atk: (-1.0 / (0.003 * sr)).exp(),
-            gate_rel: (-1.0 / (0.085 * sr)).exp(),
-            comp_c: (-1.0 / (0.06 * sr)).exp(),
-            env_fast: 0.0,
-            noise_floor: 0.008,
-            gate_gain: 1.0,
-            comp_env: 0.05,
+            rumble: Biquad::highpass(sr, 76.0, 0.707),
+            boxiness: Biquad::peaking(sr, 365.0, 0.85, -2.4),
+            presence: Biquad::peaking(sr, 2450.0, 0.95, 3.6),
+            attack: 1.0 - (-1.0 / (0.008 * sr)).exp(),
+            release: 1.0 - (-1.0 / (0.155 * sr)).exp(),
+            envelope: 0.0,
+            pause_attack: 1.0 - (-1.0 / (0.0015 * sr)).exp(),
+            pause_release: 1.0 - (-1.0 / (0.019 * sr)).exp(),
+            reference_decay: (-1.0 / (2.4 * sr)).exp(),
+            speech_reference: 0.0,
+            pause_envelope: 0.0,
+            pause_gain: 1.0,
         }
     }
 
     fn reset(&mut self) {
-        self.hp1.reset();
-        self.hp2.reset();
+        self.rumble.reset();
+        self.boxiness.reset();
         self.presence.reset();
-        self.lp.reset();
-        self.env_fast = 0.0;
-        self.noise_floor = 0.008;
-        self.gate_gain = 1.0;
-        self.comp_env = 0.05;
+        self.envelope = 0.0;
+        self.speech_reference = 0.0;
+        self.pause_envelope = 0.0;
+        self.pause_gain = 1.0;
     }
 
     #[inline]
     fn process(&mut self, x: f32) -> f32 {
-        // 1) Band-limit & vocal clarity EQ
-        let y = self.hp1.process(x);
-        let y = self.hp2.process(y);
-        let y = self.lp.process(y);
+        let y = self.rumble.process(x);
+        let y = self.boxiness.process(y);
+        let y = self.presence.process(y);
 
-        // 2) Adaptive noise floor estimation + smooth downward expander (noise gate)
-        let abs_y = y.abs();
-        let coef = if abs_y > self.env_fast { self.atk_fast } else { self.rel_fast };
-        self.env_fast = coef * self.env_fast + (1.0 - coef) * abs_y;
+        let level = y.abs();
+        let speed = if level > self.envelope { self.attack } else { self.release };
+        self.envelope += (level - self.envelope) * speed;
+        self.speech_reference = (self.speech_reference * self.reference_decay).max(self.envelope);
 
-        // Track minimum background level (noise floor) slowly upward, faster downward
-        if self.env_fast < self.noise_floor {
-            self.noise_floor = 0.996 * self.noise_floor + 0.004 * self.env_fast;
+        // Expand the last traces of noise in pauses, relative to the recording's own level.
+        let pause_speed = if level > self.pause_envelope { self.pause_attack } else { self.pause_release };
+        self.pause_envelope += (level - self.pause_envelope) * pause_speed;
+        let pause_threshold = (self.speech_reference * 0.045).min(0.015);
+        let signal_level = (self.pause_envelope + 0.25 * level) / pause_threshold.max(1.0e-5);
+        let signal_level = signal_level.min(1.0);
+        let pause_target = 0.28 + 0.72 * signal_level * signal_level;
+        let pause_speed = if pause_target > self.pause_gain { self.pause_attack } else { self.pause_release };
+        self.pause_gain += (pause_target - self.pause_gain) * pause_speed;
+
+        let gain = if self.envelope > 0.23 {
+            0.48 + (0.52 * 0.23) / self.envelope
         } else {
-            self.noise_floor = (0.99992 * self.noise_floor + 0.00008 * self.env_fast).min(0.06);
-        }
-        let thresh = (self.noise_floor * 2.4).clamp(0.006, 0.09);
-        let target_gate = if self.env_fast >= thresh {
             1.0
-        } else {
-            let ratio = (self.env_fast / thresh).clamp(0.0, 1.0);
-            // Smooth cubic curve down to -24 dB (0.06) during pauses
-            0.06 + 0.94 * ratio * ratio * ratio
         };
-        let gate_coef = if target_gate > self.gate_gain { self.gate_atk } else { self.gate_rel };
-        self.gate_gain = gate_coef * self.gate_gain + (1.0 - gate_coef) * target_gate;
-
-        let denoised = self.presence.process(y) * self.gate_gain;
-
-        // 3) Gentle vocal leveler + soft limiter
-        self.comp_env = self.comp_c * self.comp_env + (1.0 - self.comp_c) * denoised.abs();
-        let makeup = if self.comp_env > 0.12 {
-            (0.22 / self.comp_env).clamp(0.65, 1.35)
+        let leveled = y * gain * self.pause_gain * 1.45;
+        // Leave the quiet detail linear and round off only the loudest peaks.
+        let excess = leveled.abs() - 0.78;
+        if excess > 0.0 {
+            (0.78 + 0.19 * excess / (0.19 + excess)).copysign(leveled)
         } else {
-            1.35
-        };
-        (denoised * makeup).tanh()
+            leveled
+        }
     }
 }
 
 pub const EQ_FREQS: [f32; 6] = [60.0, 150.0, 400.0, 1000.0, 2400.0, 15000.0];
 
-/// Real-time per-channel speech denoiser + 6-band EQ + Mono downmix with instant click-free toggle.
+/// Enhances fixed-format MP3 decoder samples while keeping the dry and wet paths aligned.
 struct EnhanceSource<S: Source<Item = f32>> {
     inner: S,
     enabled: Arc<AtomicBool>,
@@ -339,7 +313,13 @@ struct EnhanceSource<S: Source<Item = f32>> {
     sr: f32,
     step: f32,
     ch_idx: usize,
-    dsp: Vec<ChannelDsp>,
+    denoiser: denoise::Denoiser,
+    voice_finish: Vec<VoiceFinish>,
+    next_dry: Vec<f32>,
+    ready_dry: Vec<f32>,
+    ready_wet: Vec<f32>,
+    read_pos: usize,
+    input_ended: bool,
     eq_bands: Vec<[Biquad; 6]>,
     mix: f32,
     pending_r: Option<f32>,
@@ -357,10 +337,11 @@ impl<S: Source<Item = f32>> EnhanceSource<S> {
         let channels = (inner.channels() as usize).max(1);
         let sr = (inner.sample_rate() as f32).max(8000.0);
         let mix = if enabled.load(Ordering::Acquire) { 1.0 } else { 0.0 };
-        let dsp = (0..channels).map(|_| ChannelDsp::new(sr)).collect();
+        let denoiser = denoise::Denoiser::new(sr, channels);
+        let block_samples = denoiser.block_samples();
         let gains = eq_gains.lock().map(|g| *g).unwrap_or([0.0; 6]);
         let eq_bands = (0..channels).map(|_| Self::make_eq(sr, &gains)).collect();
-        let step = 1.0 / (0.002 * sr).max(16.0);
+        let step = 1.0 / (0.012 * sr);
         Self {
             inner,
             enabled,
@@ -372,11 +353,41 @@ impl<S: Source<Item = f32>> EnhanceSource<S> {
             sr,
             step,
             ch_idx: 0,
-            dsp,
+            denoiser,
+            voice_finish: (0..channels).map(|_| VoiceFinish::new(sr)).collect(),
+            next_dry: Vec::with_capacity(block_samples),
+            ready_dry: Vec::with_capacity(block_samples),
+            ready_wet: vec![0.0; block_samples],
+            read_pos: 0,
+            input_ended: false,
             eq_bands,
             mix,
             pending_r: None,
         }
+    }
+
+    fn next_pair(&mut self) -> Option<(f32, f32)> {
+        while self.read_pos == self.ready_dry.len() {
+            std::mem::swap(&mut self.next_dry, &mut self.ready_dry);
+            self.next_dry.clear();
+            self.read_pos = 0;
+            if !self.input_ended {
+                for _ in 0..self.ready_wet.len() {
+                    let Some(x) = self.inner.next() else {
+                        self.input_ended = true;
+                        break;
+                    };
+                    self.next_dry.push(x);
+                }
+            }
+            if self.next_dry.is_empty() && self.ready_dry.is_empty() {
+                return None;
+            }
+            self.denoiser.render(&self.next_dry, &mut self.ready_wet);
+        }
+        let pos = self.read_pos;
+        self.read_pos += 1;
+        Some((self.ready_dry[pos], self.ready_wet[pos]))
     }
 
     fn make_eq(sr: f32, gains: &[f32; 6]) -> [Biquad; 6] {
@@ -391,21 +402,18 @@ impl<S: Source<Item = f32>> EnhanceSource<S> {
     }
 
     #[inline]
-    fn process_sample(&mut self, x: f32, ch: usize) -> f32 {
-        // Keep denoiser filters warm for instant click-free toggle
-        let wet = self.dsp[ch].process(x);
-        let want = if self.enabled.load(Ordering::Acquire) { 1.0 } else { 0.0 };
-        if self.mix < want {
-            self.mix = (self.mix + self.step).min(want);
-        } else if self.mix > want {
-            self.mix = (self.mix - self.step).max(want);
+    fn process_sample(&mut self, (dry, clean): (f32, f32), ch: usize) -> f32 {
+        let wet = self.voice_finish[ch].process(clean);
+        if ch == 0 {
+            let want = if self.enabled.load(Ordering::Acquire) { 1.0 } else { 0.0 };
+            self.mix += (want - self.mix).clamp(-self.step, self.step);
         }
         let mut y = if self.mix <= 0.0001 {
-            x
+            dry
         } else if self.mix >= 0.9999 {
             wet
         } else {
-            x + (wet - x) * self.mix
+            dry + (wet - dry) * self.mix
         };
 
         // 6-Band Real-Time Equalizer
@@ -440,30 +448,31 @@ impl<S: Source<Item = f32>> Iterator for EnhanceSource<S> {
         if let Some(r) = self.pending_r.take() {
             return Some(r);
         }
+        let pair = self.next_pair()?;
         if self.channels == 2 && self.ch_idx == 0 && self.mono.load(Ordering::Acquire) {
-            let l_raw = self.inner.next()?;
-            let r_raw = self.inner.next().unwrap_or(l_raw);
-            let l = self.process_sample(l_raw, 0);
-            let r = self.process_sample(r_raw, 1);
+            let l = self.process_sample(pair, 0);
+            let Some(right) = self.next_pair() else { return Some(l) };
+            let r = self.process_sample(right, 1);
             let m = 0.5 * (l + r);
             self.pending_r = Some(m);
             return Some(m);
         }
-        let x = self.inner.next()?;
         let ch = self.ch_idx;
         self.ch_idx = (self.ch_idx + 1) % self.channels;
-        Some(self.process_sample(x, ch))
+        Some(self.process_sample(pair, ch))
     }
 }
 
 impl<S: Source<Item = f32>> Source for EnhanceSource<S> {
-    fn current_frame_len(&self) -> Option<usize> { self.inner.current_frame_len() }
+    fn current_frame_len(&self) -> Option<usize> { None }
     fn channels(&self) -> u16 { self.inner.channels() }
     fn sample_rate(&self) -> u32 { self.inner.sample_rate() }
     fn total_duration(&self) -> Option<Duration> { self.inner.total_duration() }
     fn try_seek(&mut self, pos: Duration) -> Result<(), rodio::source::SeekError> {
-        for d in &mut self.dsp {
-            d.reset();
+        self.inner.try_seek(pos)?;
+        self.denoiser.reset();
+        for voice in &mut self.voice_finish {
+            voice.reset();
         }
         for bands in &mut self.eq_bands {
             for b in bands {
@@ -472,7 +481,11 @@ impl<S: Source<Item = f32>> Source for EnhanceSource<S> {
         }
         self.pending_r = None;
         self.ch_idx = 0;
-        self.inner.try_seek(pos)
+        self.next_dry.clear();
+        self.ready_dry.clear();
+        self.input_ended = false;
+        self.read_pos = 0;
+        Ok(())
     }
 }
 
@@ -1215,6 +1228,72 @@ fn mp3_duration(d: &[u8], total_len: Option<u64>) -> Option<Duration> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rodio::buffer::SamplesBuffer;
+
+    fn enhance_samples(samples: &[f32], channels: u16, rate: u32, enabled: bool) -> EnhanceSource<SamplesBuffer<f32>> {
+        EnhanceSource::new(
+            SamplesBuffer::new(channels, rate, samples.to_vec()),
+            Arc::new(AtomicBool::new(enabled)),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(Mutex::new([0.0; 6])),
+            Arc::new(AtomicBool::new(false)),
+        )
+    }
+
+    #[test]
+    fn enhancer_preserves_bypass_and_drains_buffer_after_seek() {
+        let samples: Vec<_> = (0..8126).map(|i| (0.17 * i as f32).sin() * 0.13).collect();
+        let rate = 16_000;
+        let mut dry = enhance_samples(&samples, 2, rate, false);
+        assert!(dry.by_ref().eq(samples.iter().copied()));
+
+        let mut wet = enhance_samples(&samples, 2, rate, true);
+        assert_eq!(wet.by_ref().take(83).count(), 83);
+        wet.try_seek(Duration::from_millis(90)).unwrap();
+        let offset = 90 * rate as usize * 2 / 1000;
+        let expected = enhance_samples(&samples[offset..], 2, rate, true);
+        assert!(wet.eq(expected));
+    }
+
+    #[test]
+    fn enhancer_suppresses_stable_noise_and_keeps_sustained_voice_detail() {
+        const RATE: u32 = 16_000;
+        let mut seed = 1u32;
+        let tone = |i: usize, hz: f32| (std::f32::consts::TAU * hz * i as f32 / RATE as f32).sin();
+        let samples: Vec<_> = (0..RATE as usize * 7)
+            .map(|i| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let noise = 0.043 * (seed as f32 / u32::MAX as f32 * 2.0 - 1.0)
+                    + 0.036 * tone(i, 50.0);
+                if i < RATE as usize * 2 {
+                    noise
+                } else {
+                    noise + 0.23 * tone(i, 210.0) + 0.065 * tone(i, 2100.0)
+                }
+            })
+            .collect();
+        let enhanced: Vec<_> = enhance_samples(&samples, 1, RATE, true).collect();
+        assert_eq!(enhanced.len(), samples.len());
+        assert!(enhanced.iter().all(|x| x.abs() <= 0.97));
+
+        let noise = RATE as usize..RATE as usize * 2 - RATE as usize / 10;
+        let power = |chunk: &[f32]| chunk.iter().map(|x| x * x).sum::<f32>();
+        let noise_ratio = power(&enhanced[noise.clone()]) / power(&samples[noise]);
+        assert!(noise_ratio < 0.45, "noise power ratio {noise_ratio:.3}");
+
+        let voice = RATE as usize * 5..RATE as usize * 6;
+        let amplitude = |chunk: &[f32], hz| {
+            let projection = |phase_offset| {
+                chunk.iter().enumerate().map(|(i, sample)| sample * tone(i + phase_offset, hz)).sum::<f32>()
+            };
+            let in_phase = projection(0);
+            let quadrature = projection((RATE as f32 / (4.0 * hz)).round() as usize);
+            in_phase.hypot(quadrature) * 2.0 / chunk.len() as f32
+        };
+        assert!(amplitude(&enhanced[voice.clone()], 210.0) > 0.16);
+        assert!(amplitude(&enhanced[voice], 2100.0) > 0.06);
+    }
 
     #[test]
     fn stream_reader_starts_without_waiting_for_eof() {
