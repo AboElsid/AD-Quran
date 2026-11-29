@@ -361,6 +361,8 @@ pub struct AppSettings {
     pub mushaf_size: f32,
     #[serde(default = "default_true")]
     pub show_now_panel: bool,
+    #[serde(default = "default_true")]
+    pub close_to_tray: bool,
     #[serde(default = "default_prayer_city")]
     pub prayer_city: String,
     #[serde(default = "default_prayer_country")]
@@ -370,17 +372,11 @@ pub struct AppSettings {
     #[serde(default = "default_prayer_method")]
     pub prayer_method: u8,
     #[serde(default)]
-    pub prayer_widget: bool,
+    pub prayer_coordinates: Option<crate::prayer::Coordinates>,
     #[serde(default)]
-    pub prayer_widget_top: bool,
+    pub prayer_taskbar: bool,
     #[serde(default)]
-    pub prayer_widget_compact: bool,
-    #[serde(default = "default_widget_opacity")]
-    pub prayer_widget_opacity: f32,
-    #[serde(default = "default_widget_pos")]
-    pub prayer_widget_x: f32,
-    #[serde(default = "default_widget_pos")]
-    pub prayer_widget_y: f32,
+    pub prayer_taskbar_offset: u16,
     #[serde(default = "default_true")]
     pub prayer_adhan_alert: bool,
     #[serde(default)]
@@ -396,8 +392,6 @@ fn default_prayer_city() -> String { "Cairo".into() }
 fn default_prayer_country() -> String { "Egypt".into() }
 fn default_prayer_city_ar() -> String { "القاهرة، مصر".into() }
 fn default_prayer_method() -> u8 { 5 }
-fn default_widget_opacity() -> f32 { 0.88 }
-fn default_widget_pos() -> f32 { 40.0 }
 
 impl Default for AppSettings {
     fn default() -> Self {
@@ -413,16 +407,14 @@ impl Default for AppSettings {
             zoom: 1.0,
             mushaf_size: 32.0,
             show_now_panel: true,
+            close_to_tray: true,
             prayer_city: default_prayer_city(),
             prayer_country: default_prayer_country(),
             prayer_city_ar: default_prayer_city_ar(),
             prayer_method: default_prayer_method(),
-            prayer_widget: false,
-            prayer_widget_top: false,
-            prayer_widget_compact: false,
-            prayer_widget_opacity: default_widget_opacity(),
-            prayer_widget_x: 40.0,
-            prayer_widget_y: 40.0,
+            prayer_coordinates: None,
+            prayer_taskbar: false,
+            prayer_taskbar_offset: 0,
             prayer_adhan_alert: true,
             prayer_adhan_audio: false,
         }
@@ -850,7 +842,23 @@ fn builtin_image_bytes(key: &str) -> Option<&'static [u8]> {
 
 #[cfg(test)]
 mod tests {
-    use super::ar;
+    use super::{ar, AppSettings};
+
+    #[test]
+    fn old_desktop_widget_preferences_do_not_reset_the_taskbar_counter() {
+        let old = serde_json::json!({
+            "enhance": false,
+            "autoplay": true,
+            "prayer_widget": true,
+            "prayer_widget_x": 124.0,
+            "prayer_taskbar": true,
+            "prayer_taskbar_offset": 30
+        });
+        let settings: AppSettings = serde_json::from_value(old).unwrap();
+        assert!(settings.prayer_taskbar);
+        assert_eq!(settings.prayer_taskbar_offset, 30);
+        assert!(serde_json::to_value(settings).unwrap().get("prayer_widget").is_none());
+    }
 
     #[test]
     fn numbers_inside_arabic_are_not_reversed() {

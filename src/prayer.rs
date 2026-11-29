@@ -1,9 +1,11 @@
+use chrono::{DateTime, NaiveDate, TimeZone, Timelike, Utc};
+use chrono_tz::Tz;
 use serde::{Deserialize, Serialize};
 use std::io::Cursor;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::{Duration, Instant};
 
 pub const ADHAN_AUDIO_URL: &str = "https://cdn.aladhan.com/audio/adhans/a1.mp3";
 
@@ -57,99 +59,124 @@ pub const METHOD_PRESETS: &[MethodPreset] = &[
     MethodPreset { id: 3, name_ar: "رابطة العالم الإسلامي" },
     MethodPreset { id: 16, name_ar: "دبي" },
     MethodPreset { id: 8, name_ar: "منطقة الخليج" },
+    MethodPreset { id: 9, name_ar: "الكويت" },
+    MethodPreset { id: 10, name_ar: "قطر" },
+    MethodPreset { id: 18, name_ar: "تونس" },
+    MethodPreset { id: 19, name_ar: "الجزائر" },
     MethodPreset { id: 13, name_ar: "رئاسة الشؤون الدينية (تركيا)" },
     MethodPreset { id: 2, name_ar: "الجمعية الإسلامية لأمريكا الشمالية" },
 ];
 
-#[derive(Clone, Copy, Debug)]
-pub struct LocalNow {
-    pub year: u16,
-    pub month: u16,
-    pub day: u16,
-    pub hour: u8,
-    pub minute: u8,
-    pub second: u8,
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub struct Coordinates {
+    latitude: f64,
+    longitude: f64,
 }
 
-impl LocalNow {
-    pub fn now() -> Self {
-        #[cfg(windows)]
-        {
-            #[repr(C)]
-            struct SystemTime {
-                w_year: u16,
-                w_month: u16,
-                w_day_of_week: u16,
-                w_day: u16,
-                w_hour: u16,
-                w_minute: u16,
-                w_second: u16,
-                w_milliseconds: u16,
-            }
-            extern "system" {
-                fn GetLocalTime(lp: *mut SystemTime);
-            }
-            let mut st = SystemTime {
-                w_year: 2026,
-                w_month: 1,
-                w_day_of_week: 0,
-                w_day: 1,
-                w_hour: 0,
-                w_minute: 0,
-                w_second: 0,
-                w_milliseconds: 0,
-            };
-            unsafe { GetLocalTime(&mut st) };
-            Self {
-                year: st.w_year,
-                month: st.w_month,
-                day: st.w_day,
-                hour: st.w_hour as u8,
-                minute: st.w_minute as u8,
-                second: st.w_second as u8,
-            }
+impl Coordinates {
+    pub fn new(latitude: f64, longitude: f64) -> Option<Self> {
+        if !(-90.0..=90.0).contains(&latitude) || !(-180.0..=180.0).contains(&longitude) {
+            return None;
         }
-        #[cfg(not(windows))]
-        {
-            let secs = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs();
-            let sod = (secs % 86400) as u32;
-            Self {
-                year: 2026,
-                month: 1,
-                day: 1,
-                hour: (sod / 3600) as u8,
-                minute: ((sod % 3600) / 60) as u8,
-                second: (sod % 60) as u8,
-            }
-        }
+        Some(Self {
+            latitude: (latitude * 100.0).round() / 100.0,
+            longitude: (longitude * 100.0).round() / 100.0,
+        })
+    }
+}
+
+#[derive(Clone)]
+struct PrayerQuery {
+    key: String,
+    city: String,
+    country: String,
+    coordinates: Option<Coordinates>,
+    method: u8,
+}
+
+impl PrayerQuery {
+    fn new(settings: &crate::data::AppSettings) -> Self {
+        let city = settings.prayer_city.trim().to_string();
+        let country = settings.prayer_country.trim().to_string();
+        let method = settings.prayer_method;
+        let coordinates = settings
+            .prayer_coordinates
+            .and_then(|c| Coordinates::new(c.latitude, c.longitude));
+        let key = match coordinates {
+            Some(c) => format!("gps|{:.2}|{:.2}|{method}", c.latitude, c.longitude),
+            None => format!("city|{city}|{country}|{method}"),
+        };
+        Self { key, city, country, coordinates, method }
     }
 
-    pub fn date_key(&self) -> String {
-        format!("{:04}-{:02}-{:02}", self.year, self.month, self.day)
+    fn fetch_day(
+        &self,
+        agent: &ureq::Agent,
+        date: Option<NaiveDate>,
+    ) -> Result<(PrayerDay, Tz), String> {
+        let endpoint = if self.coordinates.is_some() { "timings" } else { "timingsByCity" };
+        let mut url = format!("https://api.aladhan.com/v1/{endpoint}");
+        if let Some(date) = date {
+            url.push_str(&format!("/{}", date.format("%d-%m-%Y")));
+        }
+        let req = agent.get(&url).set("User-Agent", "AD-Quran/2.5")
+            .query("method", &self.method.to_string())
+            .query("iso8601", "true");
+        let req = match self.coordinates {
+            Some(c) => req
+                .query("latitude", &format!("{:.2}", c.latitude))
+                .query("longitude", &format!("{:.2}", c.longitude)),
+            None => req.query("city", &self.city).query("country", &self.country),
+        };
+        let resp = req.call().map_err(|err| match err {
+            ureq::Error::Status(400 | 404, _) => "تعذر العثور على الموقع. راجع اسم المدينة والدولة.".to_string(),
+            _ => "تعذر الاتصال بخدمة المواقيت. حاول مرة أخرى.".to_string(),
+        })?;
+        let data = resp.into_json::<serde_json::Value>()
+            .map_err(|_| "تعذر قراءة استجابة خدمة المواقيت.".to_string())?;
+        let (day, zone) = parse_aladhan_day(&data)
+            .ok_or_else(|| "تعذر قراءة مواقيت هذا الموقع.".to_string())?;
+        if date.is_some_and(|date| day.date != date) {
+            return Err("لم ترجع الخدمة مواقيت التاريخ المطلوب.".into());
+        }
+        Ok((day, zone))
     }
 
-    pub fn secs_since_midnight(&self) -> u32 {
-        self.hour as u32 * 3600 + self.minute as u32 * 60 + self.second as u32
+    fn fetch(self, cached: Option<PrayerSchedule>) -> Result<PrayerSchedule, String> {
+        let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(10)).build();
+        let mut schedule = if let Some(schedule) = cached {
+            schedule
+        } else {
+            let (day, timezone) = self.fetch_day(&agent, None)?;
+            PrayerSchedule { key: self.key.clone(), timezone, days: vec![day] }
+        };
+        let today = Utc::now().with_timezone(&schedule.timezone).date_naive();
+        let tomorrow = today.succ_opt().unwrap();
+        if schedule.day(today).is_none() {
+            let (day, _) = self.fetch_day(&agent, Some(today))?;
+            schedule.days.push(day);
+        }
+        if schedule.day(tomorrow).is_none() {
+            if let Ok((day, _)) = self.fetch_day(&agent, Some(tomorrow)) {
+                schedule.days.push(day);
+            }
+        }
+        schedule.days.retain(|day| day.date >= today.pred_opt().unwrap() && day.date <= tomorrow);
+        Ok(schedule)
     }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PrayerEntry {
-    pub key: String,
+    key: String,
     pub name_ar: String,
     pub hour: u8,
     pub minute: u8,
     pub is_fard: bool,
+    pub timestamp: i64,
 }
 
 impl PrayerEntry {
-    pub fn secs_since_midnight(&self) -> u32 {
-        self.hour as u32 * 3600 + self.minute as u32 * 60
-    }
-
     pub fn time_12h_ar(&self) -> String {
         format_12h_ar(self.hour, self.minute)
     }
@@ -157,10 +184,16 @@ impl PrayerEntry {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PrayerDay {
-    pub cache_key: String,
+    date: NaiveDate,
     pub hijri_ar: String,
-    pub gregorian: String,
     pub entries: Vec<PrayerEntry>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct PrayerSchedule {
+    key: String,
+    timezone: Tz,
+    days: Vec<PrayerDay>,
 }
 
 #[derive(Clone, Debug)]
@@ -168,6 +201,7 @@ pub struct PrayerStatus {
     pub next_idx: usize,
     pub next_name_ar: String,
     pub next_time_ar: String,
+    pub next_time_short: String,
     pub remaining_secs: u32,
     pub progress: f32,
     pub is_tomorrow: bool,
@@ -175,39 +209,100 @@ pub struct PrayerStatus {
 
 impl PrayerStatus {
     pub fn countdown_hms(&self) -> String {
-        let h = self.remaining_secs / 3600;
-        let m = (self.remaining_secs % 3600) / 60;
-        let s = self.remaining_secs % 60;
-        format!("{:02}:{:02}:{:02}", h, m, s)
+        let total = self.remaining_secs;
+        format!("{:02}:{:02}:{:02}", total / 3600, total / 60 % 60, total % 60)
+    }
+
+    pub fn countdown_hm(&self) -> String {
+        let total_mins = self.remaining_secs.div_ceil(60);
+        format!("{:02}:{:02}", total_mins / 60, total_mins % 60)
     }
 }
 
-pub fn format_12h_ar(hour: u8, minute: u8) -> String {
+pub struct PrayerSnapshot {
+    pub day: PrayerDay,
+    pub status: Option<PrayerStatus>,
+    pub timestamp: i64,
+}
+
+#[derive(Clone)]
+pub struct PrayerDisplay(Arc<Mutex<PrayerFeed>>);
+
+impl PrayerDisplay {
+    fn new() -> Self {
+        let cached = std::fs::read_to_string(cache_path()).ok()
+            .and_then(|text| serde_json::from_str(&text).ok());
+        Self(Arc::new(Mutex::new(PrayerFeed { cached, ..Default::default() })))
+    }
+
+    pub fn snapshot(&self) -> Option<PrayerSnapshot> {
+        self.0.lock().ok()?.schedule.as_ref()?.snapshot(Utc::now())
+    }
+
+    #[cfg(windows)]
+    pub fn tick(&self) {
+        self.0.lock().unwrap().tick(false);
+    }
+}
+
+impl PrayerSchedule {
+    fn day(&self, date: NaiveDate) -> Option<&PrayerDay> {
+        self.days.iter().find(|day| day.date == date)
+    }
+
+    fn covers_today_and_tomorrow(&self, now: DateTime<Utc>) -> bool {
+        let date = now.with_timezone(&self.timezone).date_naive();
+        self.day(date).is_some() && date.succ_opt().and_then(|date| self.day(date)).is_some()
+    }
+
+    fn snapshot(&self, now: DateTime<Utc>) -> Option<PrayerSnapshot> {
+        let date = now.with_timezone(&self.timezone).date_naive();
+        let day = self.day(date)?;
+        let timestamp = now.timestamp();
+        let next_day = date.succ_opt().and_then(|date| self.day(date));
+        let next_today = day.entries.iter().enumerate()
+            .find(|(_, entry)| entry.is_fard && entry.timestamp > timestamp);
+        let status = next_today.map(|(idx, entry)| (idx, entry, false)).or_else(|| {
+            next_day?.entries.iter().enumerate().find(|(_, e)| e.is_fard)
+                .map(|(idx, entry)| (idx, entry, true))
+        }).map(|(idx, entry, is_tomorrow)| {
+            let previous_day = date.pred_opt().and_then(|date| self.day(date));
+            let previous = previous_day.into_iter().chain([day])
+                .flat_map(|day| day.entries.iter())
+                .filter(|e| e.is_fard && e.timestamp <= timestamp)
+                .map(|e| e.timestamp).max()
+                .or_else(|| self.timezone.from_local_datetime(&date.and_hms_opt(0, 0, 0)?).earliest()
+                    .map(|time| time.timestamp()))
+                .unwrap_or(timestamp);
+            let span = (entry.timestamp - previous).max(1);
+            PrayerStatus {
+                next_idx: idx,
+                next_name_ar: entry.name_ar.clone(),
+                next_time_ar: entry.time_12h_ar(),
+                next_time_short: format_12h_ar_short(entry.hour, entry.minute),
+                remaining_secs: (entry.timestamp - timestamp).max(0) as u32,
+                progress: ((timestamp - previous) as f32 / span as f32).clamp(0.0, 1.0),
+                is_tomorrow,
+            }
+        });
+        Some(PrayerSnapshot { day: day.clone(), status, timestamp })
+    }
+}
+
+fn format_12h_ar(hour: u8, minute: u8) -> String {
     let suffix = if hour < 12 { "ص" } else { "م" };
-    let h12 = match hour % 12 {
-        0 => 12,
-        h => h,
-    };
-    format!("{:02}:{:02} {}", h12, minute, suffix)
+    let h12 = (hour + 11) % 12 + 1;
+    format!("{h12:02}:{minute:02} {suffix}")
 }
 
-fn parse_hhmm(raw: &str) -> Option<(u8, u8)> {
-    let clean = raw.trim().split_whitespace().next()?;
-    let mut parts = clean.split(':');
-    let h: u8 = parts.next()?.parse().ok()?;
-    let m: u8 = parts.next()?.parse().ok()?;
-    if h < 24 && m < 60 {
-        Some((h, m))
-    } else {
-        None
-    }
+fn format_12h_ar_short(hour: u8, minute: u8) -> String {
+    format_12h_ar(hour, minute).trim_start_matches('0').to_string()
 }
 
-pub fn parse_aladhan_json(body: &str, cache_key: String) -> Option<PrayerDay> {
-    let v: serde_json::Value = serde_json::from_str(body).ok()?;
-    let data = v.get("data")?;
-    let t = data.get("timings")?;
-
+fn parse_aladhan_day(response: &serde_json::Value) -> Option<(PrayerDay, Tz)> {
+    let data = response.get("data")?;
+    let date = NaiveDate::parse_from_str(data["date"]["gregorian"]["date"].as_str()?, "%d-%m-%Y").ok()?;
+    let timezone = data["meta"]["timezone"].as_str()?.parse::<Tz>().ok()?;
     let specs = [
         ("Fajr", "الفجر", true),
         ("Sunrise", "الشروق", false),
@@ -217,116 +312,94 @@ pub fn parse_aladhan_json(body: &str, cache_key: String) -> Option<PrayerDay> {
         ("Isha", "العشاء", true),
     ];
 
-    let mut entries = Vec::with_capacity(6);
-    for (k, ar, is_fard) in specs {
-        let raw = t.get(k)?.as_str()?;
-        let (hour, minute) = parse_hhmm(raw)?;
+    let mut entries = Vec::with_capacity(specs.len());
+    for (key, name_ar, is_fard) in specs {
+        let time = DateTime::parse_from_rfc3339(data["timings"][key].as_str()?).ok()?;
         entries.push(PrayerEntry {
-            key: k.to_string(),
-            name_ar: ar.to_string(),
-            hour,
-            minute,
+            key: key.to_string(),
+            name_ar: name_ar.to_string(),
+            hour: time.hour() as u8,
+            minute: time.minute() as u8,
             is_fard,
+            timestamp: time.timestamp(),
         });
     }
 
-    let hijri = data.get("date").and_then(|d| d.get("hijri"));
-    let weekday_ar = hijri
-        .and_then(|h| h.get("weekday"))
-        .and_then(|w| w.get("ar"))
-        .and_then(|s| s.as_str())
-        .unwrap_or("");
-    let h_day = hijri.and_then(|h| h.get("day")).and_then(|s| s.as_str()).unwrap_or("");
-    let h_month = hijri
-        .and_then(|h| h.get("month"))
-        .and_then(|m| m.get("ar"))
-        .and_then(|s| s.as_str())
-        .unwrap_or("");
-    let h_year = hijri.and_then(|h| h.get("year")).and_then(|s| s.as_str()).unwrap_or("");
-    let hijri_ar = if !h_day.is_empty() && !h_month.is_empty() {
-        format!("{} {} {} {} هـ", weekday_ar, h_day, h_month, h_year).trim().to_string()
-    } else {
-        String::new()
+    let hijri = &data["date"]["hijri"];
+    let hijri_ar = match (hijri["day"].as_str(), hijri["month"]["ar"].as_str(), hijri["year"].as_str()) {
+        (Some(day), Some(month), Some(year)) => format!("{day} {month} {year} هـ"),
+        _ => String::new(),
     };
-
-    let gregorian = data
-        .get("date")
-        .and_then(|d| d.get("readable"))
-        .and_then(|s| s.as_str())
-        .unwrap_or("")
-        .to_string();
-
-    Some(PrayerDay {
-        cache_key,
-        hijri_ar,
-        gregorian,
-        entries,
-    })
-}
-
-pub fn compute_status(day: &PrayerDay, now: LocalNow) -> Option<PrayerStatus> {
-    if day.entries.is_empty() {
-        return None;
-    }
-    let now_s = now.secs_since_midnight();
-    for (i, e) in day.entries.iter().enumerate() {
-        let target_s = e.secs_since_midnight();
-        if target_s > now_s {
-            let prev_s = if i > 0 {
-                day.entries[i - 1].secs_since_midnight()
-            } else {
-                0
-            };
-            let span = target_s.saturating_sub(prev_s).max(1);
-            let done = now_s.saturating_sub(prev_s);
-            return Some(PrayerStatus {
-                next_idx: i,
-                next_name_ar: e.name_ar.clone(),
-                next_time_ar: e.time_12h_ar(),
-                remaining_secs: target_s - now_s,
-                progress: (done as f32 / span as f32).clamp(0.0, 1.0),
-                is_tomorrow: false,
-            });
-        }
-    }
-    // Past Isha -> countdown to tomorrow's Fajr
-    let fajr = &day.entries[0];
-    let isha_s = day.entries.last().map(|e| e.secs_since_midnight()).unwrap_or(0);
-    let fajr_s = fajr.secs_since_midnight();
-    let remaining = (86400 - now_s) + fajr_s;
-    let total_night = (86400 - isha_s) + fajr_s;
-    let done = now_s.saturating_sub(isha_s);
-    Some(PrayerStatus {
-        next_idx: 0,
-        next_name_ar: fajr.name_ar.clone(),
-        next_time_ar: fajr.time_12h_ar(),
-        remaining_secs: remaining,
-        progress: (done as f32 / total_night.max(1) as f32).clamp(0.0, 1.0),
-        is_tomorrow: true,
-    })
+    Some((PrayerDay { date, hijri_ar, entries }, timezone))
 }
 
 fn cache_path() -> PathBuf {
-    crate::data::cache_root().join("prayer_cache.json")
+    crate::data::cache_root().join("prayer_schedule.json")
 }
 
-fn url_encode_simple(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for b in s.bytes() {
-        match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' => out.push(b as char),
-            b' ' => out.push_str("%20"),
-            other => out.push_str(&format!("%{:02X}", other)),
+#[derive(Default)]
+struct PrayerFeed {
+    query: Option<PrayerQuery>,
+    schedule: Option<PrayerSchedule>,
+    cached: Option<PrayerSchedule>,
+    request: Option<mpsc::Receiver<Result<PrayerSchedule, String>>>,
+    attempted_at: Option<Instant>,
+    error: Option<String>,
+}
+
+impl PrayerFeed {
+    fn select(&mut self, query: PrayerQuery) {
+        if self.query.as_ref().is_some_and(|current| current.key == query.key) {
+            return;
         }
+        self.schedule = self.cached.take().filter(|schedule| schedule.key == query.key);
+        self.query = Some(query);
+        self.request = None;
+        self.attempted_at = None;
+        self.error = None;
     }
-    out
+
+    fn tick(&mut self, refresh: bool) {
+        let Some(query) = &self.query else { return; };
+        if let Some(request) = &self.request {
+            match request.try_recv() {
+                Ok(Ok(schedule)) => {
+                    if let Ok(json) = serde_json::to_string(&schedule) {
+                        let _ = std::fs::write(cache_path(), json);
+                    }
+                    self.schedule = Some(schedule);
+                    self.request = None;
+                }
+                Ok(Err(error)) => {
+                    self.error = Some(error);
+                    self.request = None;
+                }
+                Err(mpsc::TryRecvError::Empty) => return,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.error = Some("تعذر تحديث المواقيت. حاول مرة أخرى.".into());
+                    self.request = None;
+                }
+            }
+        }
+
+        if !refresh && (self.schedule.as_ref().is_some_and(|s| s.covers_today_and_tomorrow(Utc::now()))
+            || self.attempted_at.is_some_and(|at| at.elapsed() < Duration::from_secs(120))) {
+            return;
+        }
+        let query = query.clone();
+        let cached = if refresh { None } else { self.schedule.clone() };
+        self.attempted_at = Some(Instant::now());
+        self.error = None;
+        let (sender, receiver) = mpsc::channel();
+        self.request = Some(receiver);
+        std::thread::spawn(move || {
+            let _ = sender.send(query.fetch(cached));
+        });
+    }
 }
 
 pub struct PrayerManager {
-    pub day: Arc<Mutex<Option<PrayerDay>>>,
-    pub loading: Arc<AtomicBool>,
-    pub error: Arc<Mutex<Option<String>>>,
-    active_key: String,
+    display: PrayerDisplay,
     last_adhan_key: String,
     adhan_playing: Arc<AtomicBool>,
     adhan_stop: Arc<AtomicBool>,
@@ -334,120 +407,48 @@ pub struct PrayerManager {
 
 impl PrayerManager {
     pub fn new() -> Self {
-        let cached: Option<PrayerDay> = std::fs::read_to_string(cache_path())
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok());
         Self {
-            day: Arc::new(Mutex::new(cached)),
-            loading: Arc::new(AtomicBool::new(false)),
-            error: Arc::new(Mutex::new(None)),
-            active_key: String::new(),
+            display: PrayerDisplay::new(),
             last_adhan_key: String::new(),
             adhan_playing: Arc::new(AtomicBool::new(false)),
             adhan_stop: Arc::new(AtomicBool::new(false)),
         }
     }
 
-    pub fn ensure_loaded(&mut self, city: &str, country: &str, method: u8) {
-        let now = LocalNow::now();
-        let key = format!("{}|{}|{}|{}", now.date_key(), city.trim(), country.trim(), method);
-        if self.active_key == key {
-            return;
-        }
-        // Already loaded from disk cache for this exact key?
-        if let Ok(g) = self.day.lock() {
-            if let Some(d) = g.as_ref() {
-                if d.cache_key == key {
-                    self.active_key = key;
-                    return;
-                }
-            }
-        }
-        self.active_key = key.clone();
-        self.fetch_async(city.trim().to_string(), country.trim().to_string(), method, key);
+    pub fn sync(&self, settings: &crate::data::AppSettings, refresh: bool) {
+        let mut feed = self.display.0.lock().unwrap();
+        feed.select(PrayerQuery::new(settings));
+        feed.tick(refresh);
     }
 
-    pub fn force_refresh(&mut self, city: &str, country: &str, method: u8) {
-        let now = LocalNow::now();
-        let key = format!("{}|{}|{}|{}", now.date_key(), city.trim(), country.trim(), method);
-        self.active_key = key.clone();
-        self.fetch_async(city.trim().to_string(), country.trim().to_string(), method, key);
+    pub fn snapshot(&self) -> Option<PrayerSnapshot> {
+        self.display.snapshot()
     }
 
-    fn fetch_async(&self, city: String, country: String, method: u8, key: String) {
-        self.loading.store(true, Ordering::SeqCst);
-        if let Ok(mut e) = self.error.lock() {
-            *e = None;
-        }
-        let day_arc = self.day.clone();
-        let loading = self.loading.clone();
-        let err_arc = self.error.clone();
-        std::thread::spawn(move || {
-            let url = format!(
-                "https://api.aladhan.com/v1/timingsByCity?city={}&country={}&method={}",
-                url_encode_simple(&city),
-                url_encode_simple(&country),
-                method
-            );
-            let agent = ureq::AgentBuilder::new()
-                .timeout_connect(Duration::from_secs(8))
-                .timeout_read(Duration::from_secs(10))
-                .build();
-            match agent.get(&url).set("User-Agent", "AD-Quran/2.5").call() {
-                Ok(resp) => match resp.into_string() {
-                    Ok(body) => {
-                        if let Some(parsed) = parse_aladhan_json(&body, key) {
-                            if let Ok(json) = serde_json::to_string(&parsed) {
-                                let _ = std::fs::write(cache_path(), json);
-                            }
-                            if let Ok(mut g) = day_arc.lock() {
-                                *g = Some(parsed);
-                            }
-                        } else if let Ok(mut e) = err_arc.lock() {
-                            *e = Some("تعذر قراءة مواقيت هذه المدينة — تأكد من اسم المدينة والدولة.".into());
-                        }
-                    }
-                    Err(_) => {
-                        if let Ok(mut e) = err_arc.lock() {
-                            *e = Some("تعذر قراءة استجابة الخادم.".into());
-                        }
-                    }
-                },
-                Err(_) => {
-                    if let Ok(mut e) = err_arc.lock() {
-                        *e = Some("لا يوجد اتصال بالإنترنت لتحديث المواقيت.".into());
-                    }
-                }
-            }
-            loading.store(false, Ordering::SeqCst);
-        });
+    pub fn display(&self) -> PrayerDisplay {
+        self.display.clone()
     }
 
-    pub fn snapshot(&self) -> Option<PrayerDay> {
-        self.day.lock().ok().and_then(|g| g.clone())
+    pub fn loading(&self) -> bool {
+        self.display.0.lock().unwrap().request.is_some()
     }
 
     pub fn error_text(&self) -> Option<String> {
-        self.error.lock().ok().and_then(|g| g.clone())
+        self.display.0.lock().ok()?.error.clone()
     }
 
-    /// Returns `Some(prayer_name_ar)` exactly once when the current local minute hits a fard prayer.
     pub fn check_adhan_trigger(&mut self) -> Option<String> {
-        let now = LocalNow::now();
-        let day = self.snapshot()?;
-        for e in &day.entries {
-            if !e.is_fard {
-                continue;
-            }
-            if e.hour == now.hour && e.minute == now.minute && now.second <= 15 {
-                let trig = format!("{}|{}", now.date_key(), e.key);
-                if self.last_adhan_key != trig {
-                    self.last_adhan_key = trig;
-                    return Some(e.name_ar.clone());
-                }
-            }
+        let feed = self.display.0.lock().ok()?;
+        let schedule = feed.schedule.as_ref()?;
+        let snapshot = schedule.snapshot(Utc::now())?;
+        let entry = snapshot.day.entries.iter()
+            .find(|e| e.is_fard && (0..=15).contains(&(snapshot.timestamp - e.timestamp)))?;
+        let trigger = format!("{}|{}|{}", schedule.key, snapshot.day.date, entry.key);
+        if self.last_adhan_key == trigger {
+            return None;
         }
-        None
+        self.last_adhan_key = trigger;
+        Some(entry.name_ar.clone())
     }
 
     pub fn is_adhan_playing(&self) -> bool {
@@ -517,46 +518,50 @@ impl PrayerManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
-    #[test]
-    fn parses_aladhan_json_and_computes_countdown() {
-        let sample = r#"{
-            "code": 200,
+    fn cairo_day(day: u32, fajr: &str) -> (PrayerDay, Tz) {
+        let date = format!("2026-11-{day:02}");
+        let time = |time: &str| format!("{date}T{time}:00+02:00");
+        parse_aladhan_day(&json!({
             "data": {
                 "timings": {
-                    "Fajr": "05:00",
-                    "Sunrise": "06:32",
-                    "Dhuhr": "11:43",
-                    "Asr": "14:36",
-                    "Maghrib": "16:55",
-                    "Isha": "18:17"
+                    "Fajr": time(fajr), "Sunrise": time("06:32"), "Dhuhr": time("11:43"),
+                    "Asr": time("14:36"), "Maghrib": time("16:55"), "Isha": time("18:17")
                 },
-                "date": {
-                    "readable": "29 Nov 2026",
-                    "hijri": {
-                        "day": "19",
-                        "weekday": { "ar": "الاحد" },
-                        "month": { "ar": "جُمادى الآخرة" },
-                        "year": "1448"
-                    }
-                }
+                "date": { "gregorian": { "date": format!("{day:02}-11-2026") } },
+                "meta": { "timezone": "Africa/Cairo" }
             }
-        }"#;
-        let day = parse_aladhan_json(sample, "2026-11-29|Cairo|Egypt|5".into()).unwrap();
-        assert_eq!(day.entries.len(), 6);
-        assert_eq!(day.entries[3].name_ar, "العصر");
-        assert_eq!(day.entries[3].time_12h_ar(), "02:36 م");
+        })).unwrap()
+    }
 
-        let mid = LocalNow { year: 2026, month: 11, day: 29, hour: 12, minute: 0, second: 0 };
-        let st = compute_status(&day, mid).unwrap();
-        assert_eq!(st.next_name_ar, "العصر");
-        assert_eq!(st.countdown_hms(), "02:36:00");
-        assert!(!st.is_tomorrow);
+    #[test]
+    fn countdown_uses_location_time_and_skips_sunrise() {
+        let (today, timezone) = cairo_day(29, "05:00");
+        let schedule = PrayerSchedule { key: "cairo".into(), timezone, days: vec![today] };
+        let now = Utc.with_ymd_and_hms(2026, 11, 29, 4, 0, 0).unwrap();
+        let snap = schedule.snapshot(now).unwrap();
+        assert_eq!(snap.day.entries.len(), 6);
+        let status = snap.status.unwrap();
+        assert_eq!(status.next_name_ar, "الظهر");
+        assert_eq!(status.countdown_hms(), "05:43:00");
+        assert!(!status.is_tomorrow);
+    }
 
-        let late = LocalNow { year: 2026, month: 11, day: 29, hour: 23, minute: 0, second: 0 };
-        let st2 = compute_status(&day, late).unwrap();
-        assert_eq!(st2.next_name_ar, "الفجر");
-        assert_eq!(st2.countdown_hms(), "06:00:00");
-        assert!(st2.is_tomorrow);
+    #[test]
+    fn countdown_uses_tomorrows_fajr_and_rolls_over_at_local_midnight() {
+        let (today, timezone) = cairo_day(29, "05:00");
+        let (tomorrow, _) = cairo_day(30, "05:01");
+        let schedule = PrayerSchedule { key: "cairo".into(), timezone, days: vec![today, tomorrow] };
+        let now = Utc.with_ymd_and_hms(2026, 11, 29, 21, 0, 0).unwrap();
+        let status = schedule.snapshot(now).unwrap().status.unwrap();
+        assert_eq!(status.next_name_ar, "الفجر");
+        assert_eq!(status.next_time_short, "5:01 ص");
+        assert_eq!(status.countdown_hm(), "06:01");
+        assert!(status.is_tomorrow);
+        let after_midnight = Utc.with_ymd_and_hms(2026, 11, 29, 22, 0, 0).unwrap();
+        let snap = schedule.snapshot(after_midnight).unwrap();
+        assert_eq!(snap.day.date, NaiveDate::from_ymd_opt(2026, 11, 30).unwrap());
+        assert!(!snap.status.unwrap().is_tomorrow);
     }
 }

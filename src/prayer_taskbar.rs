@@ -1,0 +1,442 @@
+#[cfg(windows)]
+mod native {
+    use std::cell::{Cell, RefCell};
+    use std::ffi::c_void;
+
+    use windows::core::{w, Error, HRESULT, PCWSTR};
+    use windows::Win32::Foundation::{
+        COLORREF, ERROR_CLASS_ALREADY_EXISTS, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM,
+    };
+    use windows::Win32::Graphics::Gdi::{
+        BeginPaint, CreateFontW, CreateRoundRectRgn, CreateSolidBrush, DeleteObject, DrawTextW,
+        EndPaint, FillRect, GetMonitorInfoW, InvalidateRect, MonitorFromWindow, SelectObject,
+        SetBkMode, SetTextColor, SetWindowRgn, CLEARTYPE_QUALITY, DEFAULT_CHARSET, DT_CENTER,
+        DT_NOPREFIX, DT_RTLREADING, DT_SINGLELINE, DT_VCENTER, HDC, MONITORINFO,
+        MONITOR_DEFAULTTONEAREST, PAINTSTRUCT, TRANSPARENT,
+    };
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::HiDpi::GetDpiForWindow;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DefWindowProcW, DestroyWindow, FindWindowExW, FindWindowW, GetClientRect,
+        GetWindow, GetWindowLongPtrW, GetWindowRect, IsWindowVisible, KillTimer, RegisterClassW,
+        SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, CREATESTRUCTW, GWLP_USERDATA,
+        GWL_EXSTYLE, GW_HWNDPREV, HMENU, HWND_TOPMOST, MA_NOACTIVATE, SET_WINDOW_POS_FLAGS,
+        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
+        SW_HIDE, WM_ERASEBKGND, WM_MOUSEACTIVATE, WM_NCCREATE, WM_NCDESTROY, WM_PAINT, WM_TIMER,
+        WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    };
+
+    use crate::prayer::PrayerDisplay;
+
+    const WIDTH: f32 = 116.0;
+    const HEIGHT: f32 = 36.0;
+    const CLASS: PCWSTR = w!("ADQuranPrayerTaskbar");
+    const TIMER_ID: usize = 1;
+
+    fn window_rect(hwnd: HWND) -> Option<RECT> {
+        let mut rect = RECT::default();
+        unsafe { GetWindowRect(hwnd, &mut rect) }.ok()?;
+        Some(rect)
+    }
+
+    struct Placement {
+        bar: HWND,
+        rect: RECT,
+    }
+
+    fn placement(offset: u16) -> Option<Placement> {
+        let bar = unsafe { FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()) }.ok()?;
+        if !unsafe { IsWindowVisible(bar) }.as_bool() {
+            return None;
+        }
+        let rect = window_rect(bar)?;
+        let monitor = unsafe { MonitorFromWindow(bar, MONITOR_DEFAULTTONEAREST) };
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if !unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool() {
+            return None;
+        }
+        let screen = info.rcMonitor;
+        let scale = (unsafe { GetDpiForWindow(bar) }.max(96) as f32) / 96.0;
+        let px = |points: f32| (points * scale).round() as i32;
+        let width = px(WIDTH);
+        let height = px(HEIGHT);
+        let offset = px(f32::from(offset.min(260)));
+        let gap = px(5.0);
+
+        // The visible intersection shrinks when an auto-hidden taskbar slides off screen.
+        let left = rect.left.max(screen.left);
+        let right = rect.right.min(screen.right);
+        let top = rect.top.max(screen.top);
+        let bottom = rect.bottom.min(screen.bottom);
+        let horizontal = rect.right - rect.left >= rect.bottom - rect.top;
+        let (x, y) = if horizontal {
+            if bottom - top < height || right - left < width + 2 * gap {
+                return None;
+            }
+            let tray =
+                unsafe { FindWindowExW(bar, HWND::default(), w!("TrayNotifyWnd"), PCWSTR::null()) }
+                    .ok()
+                    .and_then(window_rect)
+                    .filter(|r| r.right > r.left && r.left >= left && r.right <= right);
+            let target = match tray {
+                Some(tray) if tray.left - left <= right - tray.right => tray.right + gap + offset,
+                Some(tray) => tray.left - gap - width - offset,
+                None => right - px(190.0) - width - offset,
+            };
+            (
+                target.clamp(left + gap, right - width - gap),
+                top + (bottom - top - height) / 2,
+            )
+        } else {
+            if right - left < px(24.0) || bottom - top < height + 2 * gap {
+                return None;
+            }
+            let x = if rect.left <= screen.left {
+                right + gap
+            } else {
+                left - width - gap
+            };
+            let y = (bottom - px(130.0) - height - offset).max(top + gap);
+            (x, y)
+        };
+        Some(Placement {
+            bar,
+            rect: RECT {
+                left: x,
+                top: y,
+                right: x + width,
+                bottom: y + height,
+            },
+        })
+    }
+
+    fn taskbar_is_above(widget: HWND, bar: HWND) -> bool {
+        let mut window = widget;
+        // Only the topmost band can cover an already-topmost widget.
+        for _ in 0..128 {
+            let Ok(previous) = (unsafe { GetWindow(window, GW_HWNDPREV) }) else {
+                break;
+            };
+            if previous == bar {
+                return true;
+            }
+            if unsafe { GetWindowLongPtrW(previous, GWL_EXSTYLE) } & WS_EX_TOPMOST.0 as isize == 0 {
+                break;
+            }
+            window = previous;
+        }
+        false
+    }
+
+    fn position_flags(same_rect: bool, raise: bool) -> Option<SET_WINDOW_POS_FLAGS> {
+        if same_rect && !raise {
+            return None;
+        }
+        let mut flags = SWP_NOACTIVATE | SWP_NOOWNERZORDER;
+        if same_rect {
+            flags |= SWP_NOMOVE | SWP_NOSIZE;
+        }
+        if !raise {
+            flags |= SWP_NOZORDER;
+        }
+        Some(flags)
+    }
+
+    #[derive(PartialEq, Eq)]
+    struct TileText {
+        name: String,
+        time: String,
+        remaining: String,
+    }
+
+    struct WindowState {
+        display: PrayerDisplay,
+        offset: Cell<u16>,
+        text: RefCell<Option<TileText>>,
+    }
+
+    pub struct PrayerTaskbar {
+        hwnd: HWND,
+        state: Box<WindowState>,
+    }
+
+    impl PrayerTaskbar {
+        pub fn new(display: PrayerDisplay, offset: u16) -> windows::core::Result<Self> {
+            let state = Box::new(WindowState {
+                display,
+                offset: Cell::new(offset),
+                text: RefCell::new(None),
+            });
+            let hwnd = create_window(&state)?;
+            let widget = Self { hwnd, state };
+            if unsafe { SetTimer(hwnd, TIMER_ID, 500, None) } == 0 {
+                return Err(Error::from_win32());
+            }
+            refresh_window(hwnd, &widget.state);
+            Ok(widget)
+        }
+
+        pub fn set_offset(&self, offset: u16) {
+            if self.state.offset.replace(offset) != offset {
+                refresh_window(self.hwnd, &self.state);
+            }
+        }
+    }
+
+    impl Drop for PrayerTaskbar {
+        fn drop(&mut self) {
+            // Synchronous destruction clears GWLP_USERDATA before the boxed state is freed.
+            unsafe {
+                let _ = DestroyWindow(self.hwnd);
+            }
+        }
+    }
+
+    fn create_window(state: &WindowState) -> windows::core::Result<HWND> {
+        let instance = HINSTANCE(unsafe { GetModuleHandleW(PCWSTR::null()) }?.0);
+        let class = WNDCLASSW {
+            lpfnWndProc: Some(window_proc),
+            hInstance: instance,
+            lpszClassName: CLASS,
+            ..Default::default()
+        };
+        if unsafe { RegisterClassW(&class) } == 0 {
+            let error = Error::from_win32();
+            if error.code() != HRESULT::from_win32(ERROR_CLASS_ALREADY_EXISTS.0) {
+                return Err(error);
+            }
+        }
+        unsafe {
+            CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST,
+                CLASS,
+                w!("مواقيت الصلاة · AD Quran"),
+                WS_POPUP,
+                0,
+                0,
+                0,
+                0,
+                // An unowned top-level window stays independent of the player when it minimizes.
+                HWND::default(),
+                HMENU::default(),
+                instance,
+                Some((state as *const WindowState).cast::<c_void>()),
+            )
+        }
+    }
+
+    unsafe extern "system" fn window_proc(
+        hwnd: HWND,
+        message: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        if message == WM_NCCREATE {
+            let creation = unsafe { &*(lparam.0 as *const CREATESTRUCTW) };
+            unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, creation.lpCreateParams as isize) };
+            return LRESULT(1);
+        }
+
+        let state_ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const WindowState;
+        let Some(state) = (unsafe { state_ptr.as_ref() }) else {
+            return unsafe { DefWindowProcW(hwnd, message, wparam, lparam) };
+        };
+        match message {
+            WM_TIMER if wparam.0 == TIMER_ID => {
+                state.display.tick();
+                refresh_window(hwnd, state);
+                LRESULT(0)
+            }
+            WM_PAINT => {
+                paint_window(hwnd, state);
+                LRESULT(0)
+            }
+            WM_ERASEBKGND => LRESULT(1),
+            WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+            WM_NCDESTROY => unsafe {
+                let _ = KillTimer(hwnd, TIMER_ID);
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                DefWindowProcW(hwnd, message, wparam, lparam)
+            },
+            _ => unsafe { DefWindowProcW(hwnd, message, wparam, lparam) },
+        }
+    }
+
+    fn refresh_window(hwnd: HWND, state: &WindowState) {
+        let visible = unsafe { IsWindowVisible(hwnd) }.as_bool();
+        let Some(Placement { bar, rect }) = placement(state.offset.get()) else {
+            if visible {
+                let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
+            }
+            return;
+        };
+        let style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) };
+        let raise =
+            !visible || style & WS_EX_TOPMOST.0 as isize == 0 || taskbar_is_above(hwnd, bar);
+        let width = rect.right - rect.left;
+        let height = rect.bottom - rect.top;
+        let current = window_rect(hwnd).unwrap_or_default();
+        let size_changed =
+            current.right - current.left != width || current.bottom - current.top != height;
+
+        let text = state.display.snapshot().and_then(|snapshot| {
+            let status = snapshot.status?;
+            let remaining = status.countdown_hm();
+            Some(TileText {
+                name: status.next_name_ar,
+                time: status.next_time_short,
+                remaining,
+            })
+        });
+        let text_changed = {
+            let mut current_text = state.text.borrow_mut();
+            let changed = *current_text != text;
+            if changed {
+                *current_text = text;
+            }
+            changed
+        };
+
+        if let Some(mut flags) = position_flags(current == rect, raise) {
+            if !visible {
+                flags |= SWP_SHOWWINDOW;
+            }
+            let _ = unsafe {
+                SetWindowPos(
+                    hwnd,
+                    HWND_TOPMOST,
+                    rect.left,
+                    rect.top,
+                    width,
+                    height,
+                    flags,
+                )
+            };
+        }
+        if size_changed {
+            let diameter = (height * 10 / HEIGHT as i32).max(1);
+            let region =
+                unsafe { CreateRoundRectRgn(0, 0, width + 1, height + 1, diameter, diameter) };
+            if !region.0.is_null() && unsafe { SetWindowRgn(hwnd, region, false) } == 0 {
+                // The system owns the region only after a successful SetWindowRgn.
+                let _ = unsafe { DeleteObject(region) };
+            }
+        }
+        if text_changed || size_changed || !visible {
+            let _ = unsafe { InvalidateRect(hwnd, None, false) };
+        }
+    }
+
+    fn paint_window(hwnd: HWND, state: &WindowState) {
+        let mut paint = PAINTSTRUCT::default();
+        unsafe {
+            let dc = BeginPaint(hwnd, &mut paint);
+            let mut bounds = RECT::default();
+            if !dc.0.is_null() && GetClientRect(hwnd, &mut bounds).is_ok() {
+                let brush = CreateSolidBrush(COLORREF(0x001e1d1d));
+                FillRect(dc, &bounds, brush);
+                let _ = DeleteObject(brush);
+                SetBkMode(dc, TRANSPARENT);
+                let font = CreateFontW(
+                    -(bounds.bottom * 13 / HEIGHT as i32).max(1),
+                    0,
+                    0,
+                    0,
+                    400,
+                    0,
+                    0,
+                    0,
+                    DEFAULT_CHARSET.0 as u32,
+                    0,
+                    0,
+                    CLEARTYPE_QUALITY.0 as u32,
+                    0,
+                    w!("Segoe UI"),
+                );
+                let old_font = SelectObject(dc, font);
+                if let Some(text) = state.text.borrow().as_ref() {
+                    let mid = bounds.right / 2;
+                    let row = bounds.bottom / 2;
+                    SetTextColor(dc, COLORREF(0x00cdcdca));
+                    draw_line(dc, "بعد", 0, 1, mid, row, true);
+                    draw_line(dc, &text.name, mid, 1, bounds.right, row, true);
+                    SetTextColor(dc, COLORREF(0x00f7f5f5));
+                    draw_line(dc, &text.remaining, 0, row, mid, bounds.bottom - 1, false);
+                    draw_line(
+                        dc,
+                        &text.time,
+                        mid,
+                        row,
+                        bounds.right,
+                        bounds.bottom - 1,
+                        true,
+                    );
+                } else {
+                    SetTextColor(dc, COLORREF(0x00f7f5f5));
+                    draw_line(dc, "مواقيت الصلاة", 0, 0, bounds.right, bounds.bottom, true);
+                }
+                if !font.0.is_null() {
+                    SelectObject(dc, old_font);
+                    let _ = DeleteObject(font);
+                }
+            }
+            let _ = EndPaint(hwnd, &paint);
+        }
+    }
+
+    fn draw_line(dc: HDC, text: &str, left: i32, top: i32, right: i32, bottom: i32, rtl: bool) {
+        let mut text: Vec<u16> = text.encode_utf16().collect();
+        let mut rect = RECT {
+            left,
+            top,
+            right,
+            bottom,
+        };
+        let mut flags = DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX;
+        if rtl {
+            flags |= DT_RTLREADING;
+        }
+        unsafe {
+            DrawTextW(dc, &mut text, &mut rect, flags);
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use windows::Win32::UI::WindowsAndMessaging::GW_OWNER;
+
+        #[test]
+        fn raises_covered_widget_even_when_its_bounds_are_unchanged() {
+            let flags = position_flags(true, true).unwrap();
+            assert!(flags.contains(SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE));
+            assert!(!flags.contains(SWP_NOZORDER));
+            assert!(position_flags(true, false).is_none());
+        }
+
+        #[test]
+        fn creates_an_unowned_non_activating_window() {
+            let state = WindowState {
+                display: crate::prayer::PrayerManager::new().display(),
+                offset: Cell::new(0),
+                text: RefCell::new(None),
+            };
+            // Create the native window without its timer so it remains hidden during the test.
+            let hwnd = create_window(&state).unwrap();
+            let owner = unsafe { GetWindow(hwnd, GW_OWNER) };
+            let visible = unsafe { IsWindowVisible(hwnd) }.as_bool();
+            let style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) };
+            unsafe { DestroyWindow(hwnd) }.unwrap();
+            assert!(owner.is_err());
+            assert!(!visible);
+            assert!(style & WS_EX_NOACTIVATE.0 as isize != 0);
+            assert!(style & WS_EX_TOOLWINDOW.0 as isize != 0);
+        }
+    }
+}
+
+#[cfg(windows)]
+pub use native::PrayerTaskbar;

@@ -3,8 +3,14 @@
 mod audio;
 mod data;
 mod discord;
+mod location;
 mod mushaf;
 mod prayer;
+#[cfg(windows)]
+mod prayer_taskbar;
+mod prayer_view;
+#[cfg(windows)]
+mod tray;
 mod updater;
 
 use std::cell::RefCell;
@@ -406,10 +412,10 @@ fn pill_abs(ui: &mut egui::Ui, right: f32, cy: f32, label: &str, filled: bool, p
 }
 
 /// Top-bar navigation item.
-fn nav_item(ui: &mut egui::Ui, right: f32, cy: f32, label: &str, active: bool) -> (egui::Response, f32) {
+fn nav_item(ui: &mut egui::Ui, right: f32, cy: f32, label: &str, active: bool, padding: f32) -> (egui::Response, f32) {
     let p = ui.painter().clone();
     let g = p.layout_no_wrap(a(label), FontId::proportional(15.0), TEXT);
-    let w = g.size().x + 32.0;
+    let w = g.size().x + padding;
     let rect = Rect::from_min_size(pos2(right - w, cy - 19.0), vec2(w, 38.0));
     let resp = click(ui, rect, ("nav", label));
     let t = hov(ui, &resp);
@@ -590,10 +596,16 @@ struct AdQuranApp {
     pod_eps: Arc<Mutex<HashMap<String, Vec<Episode>>>>,
     pod_loading: Arc<Mutex<HashMap<String, bool>>>,
     prayer: prayer::PrayerManager,
+    #[cfg(windows)]
+    taskbar_prayer: Option<prayer_taskbar::PrayerTaskbar>,
+    #[cfg(windows)]
+    tray: Option<tray::Tray>,
     prayer_city_buf: String,
     prayer_country_buf: String,
+    prayer_location_request: Option<location::LocationRequest>,
+    prayer_location_error: Option<&'static str>,
+    prayer_location_expanded: bool,
     adhan_banner: Option<(String, std::time::Instant)>,
-    last_widget_save: std::time::Instant,
 }
 
 impl AdQuranApp {
@@ -675,10 +687,16 @@ impl AdQuranApp {
             pod_eps: Arc::new(Mutex::new(HashMap::new())),
             pod_loading: Arc::new(Mutex::new(HashMap::new())),
             prayer: prayer::PrayerManager::new(),
+            #[cfg(windows)]
+            taskbar_prayer: None,
+            #[cfg(windows)]
+            tray: None,
             prayer_city_buf,
             prayer_country_buf,
+            prayer_location_request: None,
+            prayer_location_error: None,
+            prayer_location_expanded: false,
             adhan_banner: None,
-            last_widget_save: std::time::Instant::now(),
         }
     }
 
@@ -1020,7 +1038,16 @@ impl AdQuranApp {
         let (rect, _) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
         let p = ui.painter().clone();
         let r = 24.0;
-        p.rect_filled(rect, Rounding::same(r), CARD);
+        if matches!(self.view, View::Home) {
+            rounded_grad(&p, rect, r, |point| {
+                let x = (point.x - rect.left()) / rect.width().max(1.0);
+                let y = (point.y - rect.top()) / rect.height().max(1.0);
+                let strength = (0.72 * x + 0.28 * (1.0 - y)).clamp(0.0, 1.0);
+                mix(CARD, tint, 0.26 * strength)
+            });
+        } else {
+            p.rect_filled(rect, Rounding::same(r), CARD);
+        }
         p.rect_stroke(rect, Rounding::same(r), Stroke::new(1.0_f32, Color32::from_white_alpha(18)));
 
         // Cinematic Ayah quote card on the left side of Surah Al-Kahf hero
@@ -1195,6 +1222,20 @@ impl AdQuranApp {
 // ───────────────────────────── Frame ─────────────────────────────
 impl eframe::App for AdQuranApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if ctx.input(|input| input.viewport().close_requested()) {
+            #[cfg(windows)]
+            if self.settings.close_to_tray && !self.tray.as_ref().is_some_and(tray::Tray::is_exiting) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                if self.tray.is_none() {
+                    self.tray = tray::Tray::attach(_frame);
+                }
+                if !self.tray.as_ref().is_some_and(tray::Tray::hide) {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                }
+            }
+            self.save_current_progress(true);
+        }
+
         // Apply saved UI zoom factor & Ctrl +/-/0 zoom shortcuts
         let desired_zoom = self.settings.zoom.clamp(0.85, 1.25);
         if (ctx.zoom_factor() - desired_zoom).abs() > 0.005 {
@@ -1265,11 +1306,8 @@ impl eframe::App for AdQuranApp {
         }
 
         // Prayer times background sync & Adhan trigger
-        self.prayer.ensure_loaded(
-            &self.settings.prayer_city,
-            &self.settings.prayer_country,
-            self.settings.prayer_method,
-        );
+        self.poll_prayer_location();
+        self.prayer.sync(&self.settings, false);
         if let Some(prayer_name) = self.prayer.check_adhan_trigger() {
             if self.settings.prayer_adhan_alert {
                 self.adhan_banner = Some((prayer_name, std::time::Instant::now()));
@@ -1287,10 +1325,18 @@ impl eframe::App for AdQuranApp {
             }
         }
 
-        // keep UI alive while audio is loading/playing, or prayer countdown/widget is active
         let busy = self.track.is_some() && (self.audio.is_loading() || !self.audio.is_paused());
-        if !busy && (self.settings.prayer_widget || matches!(self.view, View::Prayer | View::Home) || self.adhan_banner.is_some()) {
-            ctx.request_repaint_after(std::time::Duration::from_millis(500));
+        if !busy {
+            let delay = if self.prayer_location_request.is_some() || self.prayer.loading() {
+                200
+            } else if self.settings.prayer_taskbar
+                || matches!(self.view, View::Prayer | View::Home) || self.adhan_banner.is_some()
+            {
+                500
+            } else {
+                1000
+            };
+            ctx.request_repaint_after(std::time::Duration::from_millis(delay));
         }
         if busy {
             self.save_current_progress(false);
@@ -1376,7 +1422,7 @@ impl eframe::App for AdQuranApp {
                 let ap = ui.painter().clone();
                 ap.rect_filled(arect, 14.0, WINE.gamma_multiply(0.32));
                 ap.rect_stroke(arect, 14.0, Stroke::new(1.2_f32, GOLD.gamma_multiply(0.75)));
-                let msg = format!("حان الآن موعد أذان صلاة {} — {}", pname, self.settings.prayer_city_ar);
+                let msg = format!("حان الآن موعد أذان صلاة {} — {}", pname, self.prayer_location_label());
                 txt(&ap, pos2(arect.right() - 18.0, arect.center().y), Align2::RIGHT_CENTER, &msg, 14.5, TEXT, (arect.width() - 220.0).max(120.0));
                 let mut bx = arect.left() + 18.0;
                 if adhan_on {
@@ -1455,8 +1501,11 @@ impl eframe::App for AdQuranApp {
                 ui.add_space(8.0);
             }
             ui.push_id(key, |ui| {
-                egui::ScrollArea::vertical().scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).auto_shrink([false, false]).show(ui, |ui| {
-                    ui.add_space(6.0);
+                egui::ScrollArea::vertical().scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden).auto_shrink([false, false]).show_viewport(ui, |ui, viewport| {
+                    let prayer_view = matches!(self.view, View::Prayer);
+                    if !prayer_view {
+                        ui.add_space(6.0);
+                    }
                     match self.view.clone() {
                         View::Home => self.ui_home(ui),
                         View::Reciters => self.ui_reciters(ui),
@@ -1466,19 +1515,30 @@ impl eframe::App for AdQuranApp {
                         View::Liked => self.ui_liked(ui),
                         View::Lyrics => self.ui_lyrics(ui, ctx),
                         View::Azkar => self.ui_azkar(ui),
-                        View::Prayer => self.ui_prayer(ui),
+                        View::Prayer => self.ui_prayer(ui, viewport.height()),
                         View::Settings => self.ui_settings(ui),
                         View::Privacy => self.ui_privacy(ui),
                         View::Search => self.ui_search(ui),
                     }
-                    ui.add_space(36.0);
+                    if !prayer_view {
+                        ui.add_space(36.0);
+                    }
                 });
             });
         });
 
-        // Native Windows Desktop Prayer Widget viewport
-        if self.settings.prayer_widget {
-            self.render_prayer_widget(ctx);
+        #[cfg(windows)]
+        {
+            if self.settings.prayer_taskbar {
+                let offset = self.settings.prayer_taskbar_offset;
+                if let Some(widget) = &self.taskbar_prayer {
+                    widget.set_offset(offset);
+                } else {
+                    self.taskbar_prayer = prayer_taskbar::PrayerTaskbar::new(self.prayer.display(), offset).ok();
+                }
+            } else {
+                self.taskbar_prayer = None;
+            }
         }
     }
 }
@@ -1518,7 +1578,14 @@ impl AdQuranApp {
                 let cc = mix(MUTED, Color32::WHITE, ct);
                 p.line_segment([close_r.center() + vec2(-5.0, -5.0), close_r.center() + vec2(5.0, 5.0)], Stroke::new(1.5, cc));
                 p.line_segment([close_r.center() + vec2(5.0, -5.0), close_r.center() + vec2(-5.0, 5.0)], Stroke::new(1.5, cc));
-                if c_resp.clicked() { ctx.send_viewport_cmd(egui::ViewportCommand::Close); }
+                if c_resp.clicked() {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    ctx.request_repaint();
+                }
+                #[cfg(windows)]
+                if self.settings.close_to_tray {
+                    c_resp.on_hover_text(a("إخفاء البرنامج بجوار ساعة ويندوز"));
+                }
 
                 let mt = hov(ui, &m_resp);
                 p.rect_filled(max_r, 8.0, Color32::from_white_alpha((26.0 * mt) as u8));
@@ -1542,15 +1609,23 @@ impl AdQuranApp {
                         .paint_at(ui, emblem_r);
                 }
                 let logo = txt(&p, pos2(emblem_r.left() - 10.0, cy), Align2::RIGHT_CENTER, "القرآن", 19.0, TEXT, 120.0);
-                let mut right = logo.left() - 32.0;
+                let mut right = logo.left() - 14.0;
 
-                for (label, view, active) in [
+                let sections = [
                     ("الرئيسية", View::Home, matches!(self.view, View::Home)),
                     ("القراء", View::Reciters, matches!(self.view, View::Reciters | View::Reciter(_))),
                     ("مواقيت الصلاة", View::Prayer, matches!(self.view, View::Prayer)),
+                    ("بودكاست وقصص", View::Podcasts, matches!(self.view, View::Podcasts | View::Podcast(_))),
+                    ("أذكار", View::Azkar, matches!(self.view, View::Azkar)),
                     ("الإعدادات", View::Settings, matches!(self.view, View::Settings | View::Privacy)),
-                ] {
-                    let (resp, left) = nav_item(ui, right, cy, label, active);
+                ];
+                let search_left = rect.left() + 132.0;
+                let labels_width: f32 = sections.iter().map(|(label, _, _)| {
+                    p.layout_no_wrap(a(label), FontId::proportional(15.0), TEXT).size().x
+                }).sum();
+                let padding = ((right - search_left - 145.0 - labels_width - 36.0) / sections.len() as f32).clamp(8.0, 32.0);
+                for (label, view, active) in sections {
+                    let (resp, left) = nav_item(ui, right, cy, label, active, padding);
                     if resp.clicked() {
                         self.search.clear();
                         self.view = view;
@@ -1559,7 +1634,7 @@ impl AdQuranApp {
                 }
 
                 // search (shifted right of window buttons)
-                let sw = (rect.width() * 0.30).clamp(220.0, 400.0);
+                let sw = (rect.width() * 0.30).min(400.0).min((right - search_left - 10.0).max(64.0));
                 let srect = Rect::from_center_size(pos2(rect.left() + 132.0 + sw / 2.0, cy), vec2(sw, 42.0));
                 let focus_id = ui.id().with("search_box");
                 let focused = ui.memory(|m| m.has_focus(focus_id));
@@ -1982,23 +2057,9 @@ impl AdQuranApp {
 
 // ───────────────────────────── Pages ─────────────────────────────
 impl AdQuranApp {
-    fn ui_chips(&mut self, ui: &mut egui::Ui) {
-        let w = ui.available_width();
-        ui.allocate_ui_with_layout(vec2(w, 38.0), Layout::right_to_left(Align::Center), |ui| {
-            ui.spacing_mut().item_spacing.x = 10.0;
-            for (lbl, target) in [("الكل", View::Home), ("المصحف المرتل", View::Reciters), ("بودكاست وقصص", View::Podcasts), ("مواقيت الصلاة", View::Prayer), ("أذكار", View::Azkar), ("المفضلة", View::Liked)] {
-                let active = self.view == target;
-                if chip(ui, lbl, active).clicked() {
-                    self.search.clear();
-                    self.view = target;
-                }
-            }
-        });
-        ui.add_space(16.0);
-    }
-
     fn ui_home(&mut self, ui: &mut egui::Ui) {
-        self.ui_chips(ui);
+        prayer_view::rtl_row(ui, |ui| self.home_prayer_summary(ui));
+        ui.add_space(16.0);
 
         // Hero
         let rec0 = &RECITERS[0];
@@ -2008,48 +2069,6 @@ impl AdQuranApp {
                 self.play_surah(0, 18);
             } else {
                 self.view = View::Reciter(0);
-            }
-        }
-
-        // Quick Prayer Times strip
-        if let Some(day) = self.prayer.snapshot() {
-            if let Some(st) = prayer::compute_status(&day, prayer::LocalNow::now()) {
-                ui.add_space(14.0);
-                let (prect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 64.0), Sense::hover());
-                let resp = click(ui, prect, "home_prayer_strip");
-                let ht = hov(ui, &resp);
-                let pp = ui.painter().clone();
-                rounded_grad(&pp, prect, 16.0, |q| {
-                    let t = ((q.x - prect.left()) / prect.width().max(1.0)).clamp(0.0, 1.0);
-                    mix(mix(CARD, CARD_HI, ht), Color32::from_rgb(44, 16, 22), (1.0 - t) * 0.45)
-                });
-                pp.rect_stroke(prect, 16.0, Stroke::new(1.0_f32, GOLD.gamma_multiply(0.28 + 0.25 * ht)));
-
-                // Right side: next prayer + city
-                let title = format!("الصلاة القادمة: {}  ({} )", st.next_name_ar, st.next_time_ar);
-                txt(&pp, pos2(prect.right() - 20.0, prect.center().y - 11.0), Align2::RIGHT_CENTER, &title, 15.0, TEXT, prect.width() * 0.55);
-                let sub = if day.hijri_ar.is_empty() {
-                    self.settings.prayer_city_ar.clone()
-                } else {
-                    format!("{}  ·  {}", self.settings.prayer_city_ar, day.hijri_ar)
-                };
-                txt(&pp, pos2(prect.right() - 20.0, prect.center().y + 12.0), Align2::RIGHT_CENTER, &sub, 12.0, MUTED, prect.width() * 0.55);
-
-                // Left side: countdown + Desktop Widget toggle pill
-                let cd = st.countdown_hms();
-                let cd_g = pp.layout_no_wrap(cd, FontId::monospace(18.0), GOLD_HI);
-                let wbtn_lbl = if self.settings.prayer_widget { "الودجت: مفعّل" } else { "تثبيت على سطح المكتب" };
-                let (wbtn, wleft) = pill_abs(ui, prect.left() + 184.0, prect.center().y, wbtn_lbl, self.settings.prayer_widget, false);
-                if wbtn.clicked() {
-                    self.settings.prayer_widget = !self.settings.prayer_widget;
-                    save_settings(&self.settings);
-                }
-                let cd_x = (wleft + 184.0 + 18.0).min(prect.center().x - cd_g.size().x * 0.5).max(prect.left() + 200.0);
-                pp.galley(pos2(cd_x, prect.center().y - cd_g.size().y * 0.5), cd_g, GOLD_HI);
-
-                if resp.clicked() && !wbtn.clicked() {
-                    self.view = View::Prayer;
-                }
             }
         }
 
@@ -2123,7 +2142,6 @@ impl AdQuranApp {
     }
 
     fn ui_reciters(&mut self, ui: &mut egui::Ui) {
-        self.ui_chips(ui);
         self.title_row(ui, "القراء", &ar_count(RECITERS.len(), "قارئ واحد", "قارئان", "قراء", "قارئاً"));
         let rects = grid_rects(ui, RECITERS.len(), 172.0, 16.0, 8, |cw| cw + 56.0);
         for (i, rect) in rects.iter().enumerate() {
@@ -2166,7 +2184,6 @@ impl AdQuranApp {
     }
 
     fn ui_podcasts(&mut self, ui: &mut egui::Ui) {
-        self.ui_chips(ui);
         self.title_row(ui, "بودكاست وقصص", "دروس دينية وقصص الصحابة والسيرة النبوية");
         let rects = grid_rects(ui, PODCASTS.len(), 190.0, 16.0, 6, |cw| cw + 56.0);
         for (i, rect) in rects.iter().enumerate() {
@@ -2486,7 +2503,6 @@ impl AdQuranApp {
     }
 
     fn ui_azkar(&mut self, ui: &mut egui::Ui) {
-        self.ui_chips(ui);
         self.title_row(ui, "أذكار الصباح والمساء", "اضغط على الذكر للعدّ");
         ui.horizontal(|ui| {
             if chip(ui, "أذكار الصباح", !self.azkar_evening).clicked() {
@@ -2714,6 +2730,10 @@ impl AdQuranApp {
                 if flat_toggle(ui, "إظهار شريط «يُشغَّل الآن» الجانبي", "عرض غلاف السورة وكارت الآيات المباشر بجانب المحتوى", &mut self.settings.show_now_panel) {
                     save_settings(&self.settings);
                 }
+                #[cfg(windows)]
+                if flat_toggle(ui, "الإغلاق إلى جوار الساعة", "زر × يخفي النافذة ويترك التشغيل مستمرًا. للخروج النهائي اضغط يمينًا على أيقونة البرنامج.", &mut self.settings.close_to_tray) {
+                    save_settings(&self.settings);
+                }
 
                 // Mushaf font size row
                 {
@@ -2874,6 +2894,12 @@ impl AdQuranApp {
                         self.backup_msg = match import_backup() {
                             Ok((b, _)) => {
                                 self.settings = b.settings;
+                                self.prayer_city_buf.clone_from(&self.settings.prayer_city);
+                                self.prayer_country_buf.clone_from(&self.settings.prayer_country);
+                                self.prayer_location_request = None;
+                                self.prayer_location_error = None;
+                                self.adhan_banner = None;
+                                self.prayer.sync(&self.settings, false);
                                 self.liked = b.liked;
                                 self.liked_eps = b.liked_eps;
                                 self.progress = b.progress;
@@ -2908,492 +2934,6 @@ impl AdQuranApp {
 
                 ui.add_space(24.0);
             });
-        });
-    }
-
-    fn ui_prayer(&mut self, ui: &mut egui::Ui) {
-        let day = self.prayer.snapshot();
-        let loading = self.prayer.loading.load(Ordering::Relaxed);
-        let err = self.prayer.error_text();
-        let now = prayer::LocalNow::now();
-        let status = day.as_ref().and_then(|d| prayer::compute_status(d, now));
-
-        let avail = ui.available_width();
-        let col_w = avail.min(820.0);
-        let side_pad = ((avail - col_w) * 0.5).max(0.0);
-
-        ui.horizontal(|ui| {
-            ui.add_space(side_pad);
-            ui.vertical(|ui| {
-                ui.set_width(col_w);
-
-                // ── 1. Hero Countdown Card ──
-                let (hrect, _) = ui.allocate_exact_size(vec2(col_w, 206.0), Sense::hover());
-                let hp = ui.painter().clone();
-                rounded_grad(&hp, hrect, 22.0, |q| {
-                    let tx = ((q.x - hrect.left()) / hrect.width().max(1.0)).clamp(0.0, 1.0);
-                    let ty = ((q.y - hrect.top()) / hrect.height().max(1.0)).clamp(0.0, 1.0);
-                    mix(mix(Color32::from_rgb(56, 16, 26), CARD, tx * 0.65), CARD, ty * 0.45)
-                });
-                hp.rect_stroke(hrect, 22.0, Stroke::new(1.0_f32, GOLD.gamma_multiply(0.35)));
-                star8(&hp, pos2(hrect.left() + 44.0, hrect.top() + 44.0), 22.0, Stroke::new(1.0_f32, GOLD.gamma_multiply(0.14)));
-
-                // Right column: location, Hijri date, next prayer title
-                let loc_line = match &day {
-                    Some(d) if !d.hijri_ar.is_empty() => format!("{}  ·  {}", self.settings.prayer_city_ar, d.hijri_ar),
-                    _ => self.settings.prayer_city_ar.clone(),
-                };
-                txt(&hp, pos2(hrect.right() - 26.0, hrect.top() + 30.0), Align2::RIGHT_CENTER, &loc_line, 13.0, GOLD_HI, col_w * 0.62);
-
-                if let Some(st) = &status {
-                    let kicker = if st.is_tomorrow { "الصلاة القادمة (غداً)" } else { "الصلاة القادمة" };
-                    txt(&hp, pos2(hrect.right() - 26.0, hrect.top() + 62.0), Align2::RIGHT_CENTER, kicker, 13.5, MUTED, col_w * 0.5);
-                    txt(&hp, pos2(hrect.right() - 26.0, hrect.top() + 102.0), Align2::RIGHT_CENTER, &st.next_name_ar, 36.0, TEXT, col_w * 0.5);
-                    txt(
-                        &hp,
-                        pos2(hrect.right() - 26.0, hrect.top() + 142.0),
-                        Align2::RIGHT_CENTER,
-                        &format!("موعد الأذان: {}", st.next_time_ar),
-                        14.0,
-                        MUTED,
-                        col_w * 0.5,
-                    );
-
-                    // Left column: live countdown + Desktop Widget CTA
-                    let cd_g = hp.layout_no_wrap(st.countdown_hms(), FontId::monospace(38.0), GOLD_HI);
-                    hp.galley(pos2(hrect.left() + 28.0, hrect.top() + 56.0), cd_g, GOLD_HI);
-                    txt(&hp, pos2(hrect.left() + 28.0, hrect.top() + 38.0), Align2::LEFT_CENTER, "الوقت المتبقي", 12.5, MUTED, 180.0);
-
-                    let w_lbl = if self.settings.prayer_widget { "إيقاف ودجت سطح المكتب" } else { "تثبيت على سطح المكتب" };
-                    let (wbtn, _) = pill_abs(ui, hrect.left() + 216.0, hrect.top() + 136.0, w_lbl, !self.settings.prayer_widget, false);
-                    if wbtn.clicked() {
-                        self.settings.prayer_widget = !self.settings.prayer_widget;
-                        save_settings(&self.settings);
-                    }
-
-                    // Bottom progress bar
-                    let bar_r = Rect::from_min_max(pos2(hrect.left() + 26.0, hrect.bottom() - 26.0), pos2(hrect.right() - 26.0, hrect.bottom() - 19.0));
-                    hp.rect_filled(bar_r, 4.0, Color32::from_white_alpha(20));
-                    let fill_w = (bar_r.width() * st.progress).max(6.0);
-                    hp.rect_filled(Rect::from_min_size(pos2(bar_r.right() - fill_w, bar_r.top()), vec2(fill_w, bar_r.height())), 4.0, GOLD);
-                } else if loading {
-                    txt(&hp, pos2(hrect.center().x, hrect.center().y), Align2::CENTER_CENTER, "جاري جلب مواقيت الصلاة...", 17.0, TEXT, col_w - 48.0);
-                } else {
-                    let msg = err.as_deref().unwrap_or("تعذر جلب مواقيت الصلاة — اضغط تحديث للمحاولة مجدداً.");
-                    txt(&hp, pos2(hrect.center().x, hrect.center().y - 12.0), Align2::CENTER_CENTER, msg, 15.0, TEXT, col_w - 48.0);
-                    let (rbtn, _) = pill_abs(ui, hrect.center().x + 56.0, hrect.center().y + 34.0, "تحديث الآن", true, false);
-                    if rbtn.clicked() {
-                        self.prayer.force_refresh(&self.settings.prayer_city, &self.settings.prayer_country, self.settings.prayer_method);
-                    }
-                }
-
-                ui.add_space(16.0);
-
-                // ── 2. Six Prayer Time Cards (3x2 grid) ──
-                if let Some(d) = &day {
-                    let gap = 12.0;
-                    let cols = 3usize;
-                    let cw = (col_w - gap * (cols as f32 - 1.0)) / cols as f32;
-                    let now_s = now.secs_since_midnight();
-                    let next_idx = status.as_ref().map(|s| s.next_idx).unwrap_or(0);
-                    let is_tomorrow = status.as_ref().map(|s| s.is_tomorrow).unwrap_or(false);
-
-                    for row in 0..2 {
-                        let (rrect, _) = ui.allocate_exact_size(vec2(col_w, 98.0), Sense::hover());
-                        let p = ui.painter().clone();
-                        for c in 0..cols {
-                            let idx = row * cols + c;
-                            let Some(entry) = d.entries.get(idx) else { continue };
-                            // RTL order: column 0 is rightmost
-                            let x = rrect.right() - cw - c as f32 * (cw + gap);
-                            let cr = Rect::from_min_size(pos2(x, rrect.top()), vec2(cw, 98.0));
-                            let is_next = idx == next_idx && (!is_tomorrow || idx == 0);
-                            let passed = !is_next && entry.secs_since_midnight() <= now_s;
-
-                            let bg = if is_next {
-                                mix(CARD, WINE, 0.38)
-                            } else if passed {
-                                CARD.gamma_multiply(0.72)
-                            } else {
-                                CARD
-                            };
-                            p.rect_filled(cr, 16.0, bg);
-                            p.rect_stroke(
-                                cr,
-                                16.0,
-                                Stroke::new(
-                                    if is_next { 1.4_f32 } else { 1.0_f32 },
-                                    if is_next { GOLD.gamma_multiply(0.75) } else { Color32::from_white_alpha(14) },
-                                ),
-                            );
-
-                            let name_col = if is_next { GOLD_HI } else if passed { MUTED } else { TEXT };
-                            txt(&p, pos2(cr.right() - 18.0, cr.top() + 30.0), Align2::RIGHT_CENTER, &entry.name_ar, 17.0, name_col, cw - 80.0);
-                            let time_col = if is_next { TEXT } else if passed { MUTED } else { Color32::from_rgb(225, 225, 232) };
-                            txt(&p, pos2(cr.right() - 18.0, cr.bottom() - 28.0), Align2::RIGHT_CENTER, &entry.time_12h_ar(), 20.0, time_col, cw - 36.0);
-
-                            // Status badge on left
-                            let badge = if is_next {
-                                Some(("القادمة", GOLD))
-                            } else if !entry.is_fard {
-                                Some(("شروق", MUTED))
-                            } else if passed {
-                                Some(("مضت", Color32::from_white_alpha(90)))
-                            } else {
-                                None
-                            };
-                            if let Some((blbl, bcol)) = badge {
-                                let br = Rect::from_min_size(pos2(cr.left() + 14.0, cr.top() + 18.0), vec2(54.0, 22.0));
-                                p.rect_filled(br, 11.0, bcol.gamma_multiply(0.18));
-                                txt(&p, br.center(), Align2::CENTER_CENTER, blbl, 11.0, bcol, 50.0);
-                            }
-                        }
-                        ui.add_space(gap);
-                    }
-                }
-
-                ui.add_space(6.0);
-
-                // ── 3. Desktop Widget Controls Card ──
-                let (wcard, _) = ui.allocate_exact_size(vec2(col_w, 222.0), Sense::hover());
-                let wp = ui.painter().clone();
-                wp.rect_filled(wcard, 18.0, CARD);
-                wp.rect_stroke(wcard, 18.0, Stroke::new(1.0_f32, Color32::from_white_alpha(14)));
-                txt(&wp, pos2(wcard.right() - 22.0, wcard.top() + 26.0), Align2::RIGHT_CENTER, "ودجت سطح المكتب (Windows Desktop Widget)", 15.5, GOLD_HI, col_w - 44.0);
-                txt(
-                    &wp,
-                    pos2(wcard.right() - 22.0, wcard.top() + 48.0),
-                    Align2::RIGHT_CENTER,
-                    "بطاقة زجاجية خفيفة تتحرك بالماوس وتُحفظ في مكانها على سطح المكتب بدون أن تظهر في شريط المهام",
-                    12.0,
-                    MUTED,
-                    col_w - 44.0,
-                );
-
-                // Row 1: Enable widget + Reset position
-                let r1y = wcard.top() + 86.0;
-                let (tbtn, tleft) = pill_abs(ui, wcard.right() - 22.0, r1y, if self.settings.prayer_widget { "الودجت: مفعّل" } else { "تفعيل الودجت" }, self.settings.prayer_widget, false);
-                if tbtn.clicked() {
-                    self.settings.prayer_widget = !self.settings.prayer_widget;
-                    save_settings(&self.settings);
-                }
-                let (posbtn, _) = pill_abs(ui, tleft - 10.0, r1y, "إعادة لموقع البداية", false, false);
-                if posbtn.clicked() {
-                    self.settings.prayer_widget_x = 40.0;
-                    self.settings.prayer_widget_y = 40.0;
-                    save_settings(&self.settings);
-                }
-
-                // Row 2: Layer mode & Compact mode
-                let r2y = wcard.top() + 132.0;
-                txt(&wp, pos2(wcard.right() - 22.0, r2y), Align2::RIGHT_CENTER, "وضع التثبيت:", 13.0, MUTED, 110.0);
-                let (b1, b1l) = pill_abs(ui, wcard.right() - 122.0, r2y, "ملتصق بسطح المكتب", !self.settings.prayer_widget_top, false);
-                if b1.clicked() {
-                    self.settings.prayer_widget_top = false;
-                    save_settings(&self.settings);
-                }
-                let (b2, b2l) = pill_abs(ui, b1l - 8.0, r2y, "فوق النوافذ", self.settings.prayer_widget_top, false);
-                if b2.clicked() {
-                    self.settings.prayer_widget_top = true;
-                    save_settings(&self.settings);
-                }
-                let (b3, b3l) = pill_abs(ui, b2l - 18.0, r2y, "عرض كامل", !self.settings.prayer_widget_compact, false);
-                if b3.clicked() {
-                    self.settings.prayer_widget_compact = false;
-                    save_settings(&self.settings);
-                }
-                let (b4, _) = pill_abs(ui, b3l - 8.0, r2y, "مضغوط", self.settings.prayer_widget_compact, false);
-                if b4.clicked() {
-                    self.settings.prayer_widget_compact = true;
-                    save_settings(&self.settings);
-                }
-
-                // Row 3: Opacity slider
-                let r3y = wcard.top() + 182.0;
-                let op_pct = (self.settings.prayer_widget_opacity * 100.0).round() as i32;
-                txt(&wp, pos2(wcard.right() - 22.0, r3y), Align2::RIGHT_CENTER, &format!("شفافية الودجت: {}%", op_pct), 13.0, TEXT, 170.0);
-                let op_rect = Rect::from_min_max(pos2(wcard.left() + 26.0, r3y - 9.0), pos2(wcard.right() - 190.0, r3y + 9.0));
-                let op_norm = ((self.settings.prayer_widget_opacity - 0.45) / 0.55).clamp(0.0, 1.0);
-                let op_out = bar(ui, op_rect, "pw_opacity", op_norm);
-                if let Some(f) = op_out.live {
-                    self.settings.prayer_widget_opacity = (0.45 + f * 0.55).clamp(0.45, 1.0);
-                }
-                if op_out.released {
-                    save_settings(&self.settings);
-                }
-
-                ui.add_space(16.0);
-
-                // ── 4. Adhan Alerts Card ──
-                let (acard, _) = ui.allocate_exact_size(vec2(col_w, 120.0), Sense::hover());
-                let ap = ui.painter().clone();
-                ap.rect_filled(acard, 18.0, CARD);
-                ap.rect_stroke(acard, 18.0, Stroke::new(1.0_f32, Color32::from_white_alpha(14)));
-                txt(&ap, pos2(acard.right() - 22.0, acard.top() + 26.0), Align2::RIGHT_CENTER, "تنبيهات الأذان", 15.5, TEXT, col_w - 44.0);
-
-                let ay = acard.top() + 74.0;
-                let (al1, al1l) = pill_abs(
-                    ui,
-                    acard.right() - 22.0,
-                    ay,
-                    if self.settings.prayer_adhan_alert { "إشعار الأذان: مفعّل" } else { "إشعار الأذان: متوقف" },
-                    self.settings.prayer_adhan_alert,
-                    false,
-                );
-                if al1.clicked() {
-                    self.settings.prayer_adhan_alert = !self.settings.prayer_adhan_alert;
-                    save_settings(&self.settings);
-                }
-                let (al2, al2l) = pill_abs(
-                    ui,
-                    al1l - 10.0,
-                    ay,
-                    if self.settings.prayer_adhan_audio { "تشغيل الأذان وإيقاف التلاوة: مفعّل" } else { "تشغيل الأذان تلقائياً: متوقف" },
-                    self.settings.prayer_adhan_audio,
-                    false,
-                );
-                if al2.clicked() {
-                    self.settings.prayer_adhan_audio = !self.settings.prayer_adhan_audio;
-                    save_settings(&self.settings);
-                }
-                let adhan_now = self.prayer.is_adhan_playing();
-                let (al3, _) = pill_abs(ui, al2l - 10.0, ay, if adhan_now { "إيقاف الأذان" } else { "تجربة الأذان" }, adhan_now, false);
-                if al3.clicked() {
-                    if adhan_now {
-                        self.prayer.stop_adhan();
-                    } else {
-                        self.prayer.play_adhan();
-                    }
-                }
-
-                ui.add_space(16.0);
-
-                // ── 5. City & Calculation Method Card ──
-                egui::Frame::none()
-                    .fill(CARD)
-                    .rounding(Rounding::same(18.0))
-                    .stroke(Stroke::new(1.0_f32, Color32::from_white_alpha(14)))
-                    .inner_margin(Margin::same(20.0))
-                    .show(ui, |ui| {
-                        ui.set_width(col_w - 40.0);
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            ui.label(egui::RichText::new(a("اختيار المدينة وطريقة الحساب")).size(15.5).color(TEXT));
-                        });
-                        ui.add_space(10.0);
-
-                        // Preset cities wrapped nicely
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
-                            for preset in prayer::CITY_PRESETS {
-                                let active = self.settings.prayer_city.eq_ignore_ascii_case(preset.city)
-                                    && self.settings.prayer_country.eq_ignore_ascii_case(preset.country);
-                                if chip(ui, preset.ar, active).clicked() {
-                                    self.settings.prayer_city = preset.city.into();
-                                    self.settings.prayer_country = preset.country.into();
-                                    self.settings.prayer_city_ar = preset.ar.into();
-                                    self.settings.prayer_method = preset.method;
-                                    self.prayer_city_buf = preset.city.into();
-                                    self.prayer_country_buf = preset.country.into();
-                                    save_settings(&self.settings);
-                                    self.prayer.force_refresh(preset.city, preset.country, preset.method);
-                                }
-                            }
-                        });
-
-                        ui.add_space(14.0);
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            ui.label(egui::RichText::new(a("مدينة مخصصة (بالإنجليزية):")).size(12.5).color(MUTED));
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.prayer_city_buf)
-                                    .desired_width(140.0)
-                                    .hint_text("City e.g. Cairo"),
-                            );
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.prayer_country_buf)
-                                    .desired_width(140.0)
-                                    .hint_text("Country e.g. Egypt"),
-                            );
-                            if chip(ui, "تطبيق", true).clicked() {
-                                let c = self.prayer_city_buf.trim().to_string();
-                                let co = self.prayer_country_buf.trim().to_string();
-                                if !c.is_empty() && !co.is_empty() {
-                                    self.settings.prayer_city = c.clone();
-                                    self.settings.prayer_country = co.clone();
-                                    self.settings.prayer_city_ar = format!("{}, {}", c, co);
-                                    save_settings(&self.settings);
-                                    self.prayer.force_refresh(&c, &co, self.settings.prayer_method);
-                                }
-                            }
-                        });
-
-                        ui.add_space(14.0);
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            ui.label(egui::RichText::new(a("طريقة الحساب:")).size(12.5).color(MUTED));
-                        });
-                        ui.add_space(6.0);
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
-                            for m in prayer::METHOD_PRESETS {
-                                let active = self.settings.prayer_method == m.id;
-                                if chip(ui, m.name_ar, active).clicked() {
-                                    self.settings.prayer_method = m.id;
-                                    save_settings(&self.settings);
-                                    self.prayer.force_refresh(&self.settings.prayer_city, &self.settings.prayer_country, m.id);
-                                }
-                            }
-                        });
-                    });
-
-                ui.add_space(24.0);
-            });
-        });
-    }
-
-    /// Native Windows Desktop Prayer Times Widget (frameless, transparent, draggable, hidden from taskbar).
-    fn render_prayer_widget(&mut self, ctx: &egui::Context) {
-        let compact = self.settings.prayer_widget_compact;
-        let size = if compact { vec2(268.0, 98.0) } else { vec2(320.0, 296.0) };
-        let level = if self.settings.prayer_widget_top {
-            egui::WindowLevel::AlwaysOnTop
-        } else {
-            egui::WindowLevel::AlwaysOnBottom
-        };
-
-        let widget_id = egui::ViewportId::from_hash_of("ad_quran_prayer_desktop_widget");
-        let builder = egui::ViewportBuilder::default()
-            .with_title("مواقيت الصلاة — AD Quran")
-            .with_decorations(false)
-            .with_transparent(true)
-            .with_taskbar(false)
-            .with_resizable(false)
-            .with_inner_size(size)
-            .with_position(pos2(self.settings.prayer_widget_x, self.settings.prayer_widget_y))
-            .with_window_level(level);
-
-        ctx.show_viewport_immediate(widget_id, builder, |wctx, _class| {
-            // Keep size & window level synced when toggled from main settings
-            wctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
-            wctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(level));
-
-            if wctx.input(|i| i.viewport().close_requested()) {
-                self.settings.prayer_widget = false;
-                save_settings(&self.settings);
-                return;
-            }
-
-            // Persist dragged desktop position cleanly
-            if let Some(outer) = wctx.input(|i| i.viewport().outer_rect) {
-                let dx = (outer.min.x - self.settings.prayer_widget_x).abs();
-                let dy = (outer.min.y - self.settings.prayer_widget_y).abs();
-                if (dx > 2.0 || dy > 2.0) && self.last_widget_save.elapsed() > std::time::Duration::from_millis(600) {
-                    self.settings.prayer_widget_x = outer.min.x;
-                    self.settings.prayer_widget_y = outer.min.y;
-                    save_settings(&self.settings);
-                    self.last_widget_save = std::time::Instant::now();
-                }
-            }
-
-            let alpha = (self.settings.prayer_widget_opacity.clamp(0.45, 1.0) * 255.0) as u8;
-            let day = self.prayer.snapshot();
-            let now = prayer::LocalNow::now();
-            let status = day.as_ref().and_then(|d| prayer::compute_status(d, now));
-
-            egui::CentralPanel::default()
-                .frame(egui::Frame::none().fill(Color32::TRANSPARENT))
-                .show(wctx, |ui| {
-                    let rect = ui.max_rect().shrink(3.0);
-                    let p = ui.painter().clone();
-
-                    // Drag anywhere on the card
-                    let drag = ui.interact(rect, ui.id().with("pw_drag"), Sense::drag());
-                    if drag.drag_started_by(egui::PointerButton::Primary) {
-                        wctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
-                    }
-
-                    // Translucent glass background matching AD Quran theme
-                    let glass = Color32::from_rgba_unmultiplied(18, 17, 22, alpha);
-                    p.rect_filled(rect, 20.0, glass);
-                    p.rect_stroke(rect, 20.0, Stroke::new(1.1_f32, GOLD.gamma_multiply(0.45)));
-
-                    // Top subtle accent glow
-                    let top_band = Rect::from_min_size(rect.min, vec2(rect.width(), 44.0));
-                    p.rect_filled(top_band, Rounding { nw: 20.0, ne: 20.0, sw: 0.0, se: 0.0 }, WINE.gamma_multiply(0.18));
-
-                    // Tiny hover controls (left side: close & compact toggle)
-                    let close_r = Rect::from_center_size(pos2(rect.left() + 18.0, rect.top() + 18.0), vec2(22.0, 22.0));
-                    let mode_r = Rect::from_center_size(pos2(rect.left() + 44.0, rect.top() + 18.0), vec2(22.0, 22.0));
-                    let cresp = click(ui, close_r, "pw_close");
-                    let mresp = click(ui, mode_r, "pw_mode");
-                    let ct = hov(ui, &cresp);
-                    let mt = hov(ui, &mresp);
-
-                    p.circle_filled(close_r.center(), 10.0, Color32::from_rgba_unmultiplied(220, 40, 55, (180.0 * ct + 22.0) as u8));
-                    p.line_segment([close_r.center() + vec2(-3.5, -3.5), close_r.center() + vec2(3.5, 3.5)], Stroke::new(1.3_f32, mix(MUTED, Color32::WHITE, ct)));
-                    p.line_segment([close_r.center() + vec2(3.5, -3.5), close_r.center() + vec2(-3.5, 3.5)], Stroke::new(1.3_f32, mix(MUTED, Color32::WHITE, ct)));
-                    if cresp.clicked() {
-                        self.settings.prayer_widget = false;
-                        save_settings(&self.settings);
-                    }
-
-                    p.circle_filled(mode_r.center(), 10.0, Color32::from_white_alpha((40.0 * mt + 14.0) as u8));
-                    p.rect_stroke(Rect::from_center_size(mode_r.center(), vec2(8.0, if compact { 8.0 } else { 4.5 })), 1.5, Stroke::new(1.2_f32, mix(MUTED, GOLD_HI, mt)));
-                    if mresp.clicked() {
-                        self.settings.prayer_widget_compact = !self.settings.prayer_widget_compact;
-                        save_settings(&self.settings);
-                    }
-
-                    // City label on top right
-                    txt(&p, pos2(rect.right() - 16.0, rect.top() + 18.0), Align2::RIGHT_CENTER, &self.settings.prayer_city_ar, 12.0, GOLD_HI, rect.width() - 80.0);
-
-                    if let Some(st) = &status {
-                        if compact {
-                            // Compact pill layout
-                            txt(&p, pos2(rect.right() - 16.0, rect.top() + 50.0), Align2::RIGHT_CENTER, &format!("الصلاة القادمة: {}", st.next_name_ar), 13.5, TEXT, 140.0);
-                            let cd_g = p.layout_no_wrap(st.countdown_hms(), FontId::monospace(20.0), GOLD_HI);
-                            p.galley(pos2(rect.left() + 16.0, rect.top() + 39.0), cd_g, GOLD_HI);
-                            let br = Rect::from_min_max(pos2(rect.left() + 16.0, rect.bottom() - 16.0), pos2(rect.right() - 16.0, rect.bottom() - 11.0));
-                            p.rect_filled(br, 3.0, Color32::from_white_alpha(20));
-                            let fw = (br.width() * st.progress).max(4.0);
-                            p.rect_filled(Rect::from_min_size(pos2(br.right() - fw, br.top()), vec2(fw, br.height())), 3.0, GOLD);
-                        } else {
-                            // Full glass widget layout
-                            txt(&p, pos2(rect.right() - 18.0, rect.top() + 52.0), Align2::RIGHT_CENTER, &st.next_name_ar, 22.0, TEXT, 140.0);
-                            txt(&p, pos2(rect.right() - 18.0, rect.top() + 76.0), Align2::RIGHT_CENTER, &format!("أذان {}", st.next_time_ar), 12.0, MUTED, 140.0);
-                            let cd_g = p.layout_no_wrap(st.countdown_hms(), FontId::monospace(24.0), GOLD_HI);
-                            p.galley(pos2(rect.left() + 18.0, rect.top() + 46.0), cd_g, GOLD_HI);
-
-                            let br = Rect::from_min_max(pos2(rect.left() + 18.0, rect.top() + 94.0), pos2(rect.right() - 18.0, rect.top() + 99.0));
-                            p.rect_filled(br, 3.0, Color32::from_white_alpha(20));
-                            let fw = (br.width() * st.progress).max(4.0);
-                            p.rect_filled(Rect::from_min_size(pos2(br.right() - fw, br.top()), vec2(fw, br.height())), 3.0, GOLD);
-
-                            // 5 Fard Prayers list
-                            if let Some(d) = &day {
-                                let mut y = rect.top() + 114.0;
-                                for (idx, e) in d.entries.iter().enumerate() {
-                                    if !e.is_fard {
-                                        continue;
-                                    }
-                                    let is_next = idx == st.next_idx && (!st.is_tomorrow || idx == 0);
-                                    let row_r = Rect::from_min_size(pos2(rect.left() + 12.0, y), vec2(rect.width() - 24.0, 31.0));
-                                    if is_next {
-                                        p.rect_filled(row_r, 9.0, WINE.gamma_multiply(0.38));
-                                        p.rect_stroke(row_r, 9.0, Stroke::new(1.0_f32, GOLD.gamma_multiply(0.55)));
-                                    }
-                                    let ncol = if is_next { GOLD_HI } else { TEXT };
-                                    let tcol = if is_next { Color32::WHITE } else { MUTED };
-                                    txt(&p, pos2(row_r.right() - 12.0, row_r.center().y), Align2::RIGHT_CENTER, &e.name_ar, 14.0, ncol, 120.0);
-                                    txt(&p, pos2(row_r.left() + 12.0, row_r.center().y), Align2::LEFT_CENTER, &e.time_12h_ar(), 13.5, tcol, 110.0);
-                                    y += 34.0;
-                                }
-                            }
-                        }
-                    } else {
-                        txt(&p, rect.center(), Align2::CENTER_CENTER, "جاري تحميل المواقيت...", 13.5, MUTED, rect.width() - 24.0);
-                    }
-                });
-
-            wctx.request_repaint_after(std::time::Duration::from_millis(500));
         });
     }
 
@@ -3463,8 +3003,8 @@ impl AdQuranApp {
                 let cards: &[(&str, &str, &str)] = &[
                     (
                         "01",
-                        "لا يوجد تتبع أو جمع بيانات",
-                        "التطبيق لا يجمع أي بيانات شخصية، ولا يتتبع نشاطك، ولا يرسل أي تحليلات أو إحصائيات لأي طرف ثالث.",
+                        "لا تتبع ولا تحليلات",
+                        "إذا اخترت استخدام موقعك، تُحفظ إحداثياته التقريبية محلياً وتُرسل إلى خدمة المواقيت عند تحديث الجدول.",
                     ),
                     (
                         "02",
