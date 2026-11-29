@@ -36,6 +36,7 @@ impl DiscordRpc {
                                 .map(|d| d.as_secs() as i64)
                                 .unwrap_or(0);
                             let mut act = activity::Activity::new()
+                                .activity_type(activity::ActivityType::Listening)
                                 .details(&details)
                                 .state(&state)
                                 .timestamps(activity::Timestamps::new().start(now));

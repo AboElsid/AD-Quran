@@ -288,7 +288,7 @@ pub const PODCASTS: &[PodcastSeries] = &[
     PodcastSeries { id: "Qisas_Sahaba", title: "قصص الصحابة", speaker: "قصص مختارة", count: 20, cover: "builtin:pod_sahaba" },
     PodcastSeries { id: "3_20251028_202510", title: "قصص الأنبياء", speaker: "الشيخ محمد متولي الشعراوي", count: 43, cover: "builtin:pod_sharawy" },
     PodcastSeries { id: "2_20200913_20200913", title: "كأنك تراه", speaker: "د. حازم شومان", count: 29, cover: "builtin:pod_shoman" },
-    PodcastSeries { id: "Fi_Dilal_Seera_RagheB_SarjanI_Al_Ahd-maKKi_uP_bY_mUSLEm", title: "في ظلال السيرة (العهد المكي)", speaker: "د. راغب السرجاني", count: 14, cover: "https://thumb.wikimedia.org/wikipedia/commons/thumb/b/b8/Edited_Great_Mosque_of_Mecca1_5-2019-ccsa4.0_%28cropped%29.jpg/500px-Edited_Great_Mosque_of_Mecca1_5-2019-ccsa4.0_%28cropped%29.jpg" },
+    PodcastSeries { id: "Fi_Dilal_Seera_RagheB_SarjanI_Al_Ahd-maKKi_uP_bY_mUSLEm", title: "في ظلال السيرة (العهد المكي)", speaker: "د. راغب السرجاني", count: 14, cover: "builtin:pod_makki" },
     PodcastSeries { id: "Fi_Dilal_Seera_RagheB_SarjanI_Al_Ahd-madani_uP_bY_mUSLEm", title: "في ظلال السيرة (العهد المدني)", speaker: "د. راغب السرجاني", count: 32, cover: "builtin:pod_madani" },
 ];
 
@@ -733,6 +733,7 @@ fn builtin_image_bytes(key: &str) -> Option<&'static [u8]> {
         "pod_sahaba" => include_bytes!("ui/portraits/pod_sahaba.jpg"),
         "pod_sharawy" => include_bytes!("ui/portraits/pod_sharawy.jpg"),
         "pod_shoman" => include_bytes!("ui/portraits/pod_shoman.jpg"),
+        "pod_makki" => include_bytes!("ui/portraits/pod_makki.jpg"),
         "pod_madani" => include_bytes!("ui/portraits/pod_madani.jpg"),
         _ => return None,
     })
