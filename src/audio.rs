@@ -624,7 +624,7 @@ impl AudioEngine {
                                 eq_dirty,
                             );
                             s.append(src);
-                            if start_secs > 1.0 {
+                            if start_secs > 0.0 {
                                 let _ = s.try_seek(Duration::from_secs_f32(start_secs));
                             }
                             if play_gen.load(Ordering::SeqCst) == gen {
@@ -751,7 +751,7 @@ impl AudioEngine {
                         eq_dirty,
                     );
                     s.append(src);
-                    if start_secs > 1.0 {
+                    if start_secs > 0.0 {
                         let _ = s.try_seek(Duration::from_secs_f32(start_secs));
                     }
                     if play_gen.load(Ordering::SeqCst) == gen {
@@ -802,6 +802,10 @@ impl AudioEngine {
             return self.desired_paused.load(Ordering::Relaxed);
         }
         self.sink.lock().ok().and_then(|g| g.as_ref().map(|s| s.is_paused())).unwrap_or(true)
+    }
+
+    pub fn has_sink(&self) -> bool {
+        self.sink.lock().is_ok_and(|sink| sink.is_some())
     }
 
     pub fn is_finished(&self) -> bool {

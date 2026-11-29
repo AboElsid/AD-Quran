@@ -1,16 +1,18 @@
 use super::*;
 
 const PRAYER_EDGE_SPACE: f32 = 14.0;
+const PRAYER_VERSE: &str = "إِنَّ الصَّلَاةَ كَانَتْ عَلَى الْمُؤْمِنِينَ كِتَابًا مَّوْقُوتًا";
 
 fn center_prayer_content(
     ui: &mut egui::Ui,
     viewport_height: f32,
+    min_top_space: f32,
     contents: impl FnOnce(&mut egui::Ui),
 ) -> Rect {
     let height_id = ui.id().with("prayer_content_height");
     let measured = ui.data(|data| data.get_temp::<f32>(height_id));
-    let top_space = |height: f32| ((viewport_height - height) * 0.5).max(PRAYER_EDGE_SPACE);
-    let top = measured.map_or(PRAYER_EDGE_SPACE, top_space);
+    let top_space = |height: f32| ((viewport_height - height) * 0.5).max(min_top_space);
+    let top = measured.map_or(min_top_space, top_space);
 
     ui.add_space(top);
     let bounds = ui.scope(contents).response.rect;
@@ -25,6 +27,17 @@ fn center_prayer_content(
         }
     }
     bounds
+}
+
+fn paint_prayer_verse(ui: &egui::Ui, band: Rect, texture: egui::TextureId, size: Vec2, uv: Rect) {
+    let center = pos2(
+        band.center().x,
+        band.bottom() - band.height().min(size.y.max(220.0)) * 0.5,
+    );
+    let image = Rect::from_center_size(center, size * (band.width() / size.x).min(1.0));
+    ui.painter()
+        .with_clip_rect(band)
+        .image(texture, image, uv, Color32::from_rgb(101, 89, 93));
 }
 
 pub(super) fn rtl_row<R>(
@@ -50,11 +63,13 @@ fn plain_action(title: &str, accent: bool) -> egui::Button<'static> {
 fn location_header(
     ui: &mut egui::Ui,
     place: &str,
+    method: &str,
     locating: bool,
     expanded: bool,
 ) -> egui::InnerResponse<(bool, bool)> {
     rtl_row(ui, |ui| {
         ui.label(egui::RichText::new(a(place)).size(18.0).color(TEXT));
+        ui.label(egui::RichText::new(a(method)).size(12.0).color(MUTED));
         let location_button = if locating {
             "جارٍ تحديد موقعك…"
         } else if place == "موقعي الحالي" {
@@ -116,13 +131,14 @@ fn next_prayer(ui: &mut egui::Ui, status: &prayer::PrayerStatus) -> Rect {
     } else {
         "الصلاة القادمة"
     };
-    let column_width = width * 0.47;
-    let right = rect.right();
-    let left = rect.left();
+    let column_width = (width * 0.46).min(180.0);
+    let offset = (width * 0.24).min(96.0);
+    let right = rect.center().x + offset;
+    let left = rect.center().x - offset;
     txt(
         painter,
         pos2(right, rect.top() + 11.0),
-        Align2::RIGHT_CENTER,
+        Align2::CENTER_CENTER,
         label,
         13.0,
         MUTED,
@@ -131,7 +147,7 @@ fn next_prayer(ui: &mut egui::Ui, status: &prayer::PrayerStatus) -> Rect {
     txt(
         painter,
         pos2(right, rect.top() + 40.0),
-        Align2::RIGHT_CENTER,
+        Align2::CENTER_CENTER,
         &status.next_name_ar,
         29.0,
         TEXT,
@@ -140,7 +156,7 @@ fn next_prayer(ui: &mut egui::Ui, status: &prayer::PrayerStatus) -> Rect {
     txt(
         painter,
         pos2(right, rect.top() + 66.0),
-        Align2::RIGHT_CENTER,
+        Align2::CENTER_CENTER,
         &status.next_time_ar,
         15.0,
         MUTED,
@@ -150,7 +166,7 @@ fn next_prayer(ui: &mut egui::Ui, status: &prayer::PrayerStatus) -> Rect {
     txt(
         painter,
         pos2(left, rect.top() + 11.0),
-        Align2::LEFT_CENTER,
+        Align2::CENTER_CENTER,
         "الوقت المتبقي",
         13.0,
         MUTED,
@@ -159,14 +175,14 @@ fn next_prayer(ui: &mut egui::Ui, status: &prayer::PrayerStatus) -> Rect {
     let countdown_size = (column_width / 5.1).clamp(17.0, 36.0);
     painter.text(
         pos2(left, rect.top() + 45.0),
-        Align2::LEFT_CENTER,
+        Align2::CENTER_CENTER,
         status.countdown_hms(),
         FontId::monospace(countdown_size),
         GOLD_HI,
     );
     let track = Rect::from_min_max(
-        pos2(left, rect.bottom() - 4.0),
-        pos2(right, rect.bottom() - 1.0),
+        pos2(rect.left(), rect.bottom() - 4.0),
+        pos2(rect.right(), rect.bottom() - 1.0),
     );
     painter.rect_filled(track, 2.0, Color32::from_white_alpha(28));
     if status.progress > 0.0 {
@@ -406,7 +422,31 @@ impl AdQuranApp {
         let available = ui.available_width();
         let width = (available - 40.0).clamp(1.0, 800.0);
         let snapshot = self.prayer.snapshot();
-        center_prayer_content(ui, viewport_height, |ui| {
+        let verse_width = (available - 40.0).clamp(1.0, 1480.0);
+        let max_verse_size = (viewport_height * 0.115).clamp(42.0, 72.0);
+        let verse_size = (verse_width / 14.0).clamp(12.0, max_verse_size).floor();
+        let verse = self
+            .mushaf
+            .render_block(
+                ui.ctx(),
+                "prayer_verse",
+                PRAYER_VERSE,
+                verse_size,
+                verse_width,
+                true,
+            )
+            .map(|(texture, size)| {
+                // Trim the renderer's blank margins so the large verse leaves room for the timetable.
+                let uv = Rect::from_min_max(
+                    pos2(0.0, verse_size * 0.35 / size.y),
+                    pos2(1.0, 1.0 - verse_size * 0.8 / size.y),
+                );
+                (texture, vec2(size.x, size.y * uv.height()), uv)
+            });
+        let top = ui.next_widget_position().y;
+        let center_x = ui.max_rect().left() + available * 0.5;
+        let verse_space = verse.map_or(PRAYER_EDGE_SPACE, |(_, size, _)| size.y + 16.0);
+        let bounds = center_prayer_content(ui, viewport_height, verse_space, |ui| {
             ui.horizontal_top(|ui| {
                 ui.add_space((available - width) / 2.0);
                 ui.vertical(|ui| {
@@ -426,6 +466,13 @@ impl AdQuranApp {
                 });
             });
         });
+        if let Some((texture, size, uv)) = verse {
+            let band = Rect::from_min_max(
+                pos2(center_x - verse_width * 0.5, top),
+                pos2(center_x + verse_width * 0.5, bounds.top() - 8.0),
+            );
+            paint_prayer_verse(ui, band, texture, size, uv);
+        }
     }
 
     pub(super) fn poll_prayer_location(&mut self) {
@@ -462,9 +509,14 @@ impl AdQuranApp {
     }
 
     fn prayer_location(&mut self, ui: &mut egui::Ui) {
+        let method = prayer::METHOD_PRESETS
+            .iter()
+            .find(|method| method.id == self.settings.prayer_method)
+            .map_or("طريقة مخصصة", |method| method.name_ar);
         let (locate, toggle) = location_header(
             ui,
             self.prayer_location_label(),
+            method,
             self.prayer_location_request.is_some(),
             self.prayer_location_expanded,
         )
@@ -768,12 +820,17 @@ mod tests {
                             )
                             .auto_shrink([false, false])
                             .show_viewport(ui, |ui, viewport| {
-                                bounds = center_prayer_content(ui, viewport.height(), |ui| {
-                                    ui.allocate_exact_size(
-                                        vec2(400.0, content_height),
-                                        Sense::hover(),
-                                    );
-                                });
+                                bounds = center_prayer_content(
+                                    ui,
+                                    viewport.height(),
+                                    PRAYER_EDGE_SPACE,
+                                    |ui| {
+                                        ui.allocate_exact_size(
+                                            vec2(400.0, content_height),
+                                            Sense::hover(),
+                                        );
+                                    },
+                                );
                             });
                         scroll_content_height = scroll.content_size.y;
                     });
@@ -830,7 +887,13 @@ mod tests {
                             )
                             .auto_shrink([false, false])
                             .show(ui, |ui| {
-                                let header = location_header(ui, "Cairo, Egypt", locating, false);
+                                let header = location_header(
+                                    ui,
+                                    "Cairo, Egypt",
+                                    "الهيئة المصرية العامة للمساحة",
+                                    locating,
+                                    false,
+                                );
                                 let countdown = next_prayer(ui, &status);
                                 assert!(header.response.rect.height() <= 80.0);
                                 assert!(screen.contains(countdown.right_bottom()));

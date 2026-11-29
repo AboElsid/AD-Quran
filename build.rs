@@ -31,11 +31,13 @@ fn main() {
     let rc_path = out.join("app.rc");
     let res_path = out.join("app.res");
     let ico_escaped = ico_path.to_string_lossy().replace('\\', "/");
+    let version_display = format!("{}.0", env!("CARGO_PKG_VERSION"));
+    let version_commas = version_display.replace('.', ",");
     let rc_content = format!(
         r#"1 ICON "{ico_escaped}"
 1 VERSIONINFO
-FILEVERSION 2,5,1,0
-PRODUCTVERSION 2,5,1,0
+FILEVERSION {version_commas}
+PRODUCTVERSION {version_commas}
 FILEFLAGSMASK 0x3fL
 FILEFLAGS 0x0L
 FILEOS 0x40004L
@@ -48,12 +50,12 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "DR.AD (AD Studio) - AboElsid\0"
             VALUE "FileDescription", "AD Quran - Native Quran & Islamic Podcasts Player\0"
-            VALUE "FileVersion", "2.5.1.0\0"
+            VALUE "FileVersion", "{version_display}\0"
             VALUE "InternalName", "AD-Quran\0"
             VALUE "LegalCopyright", "Copyright (C) 2026 DR.AD (AD Studio) - AboElsid | discord.gg/QJC8KWZ6F6\0"
             VALUE "OriginalFilename", "AD-Quran.exe\0"
             VALUE "ProductName", "AD Quran\0"
-            VALUE "ProductVersion", "2.5.1.0\0"
+            VALUE "ProductVersion", "{version_display}\0"
         END
     END
     BLOCK "VarFileInfo"

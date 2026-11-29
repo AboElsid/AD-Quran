@@ -1,11 +1,15 @@
 #[cfg(windows)]
 mod native {
-    use std::cell::{Cell, RefCell};
+    use std::cell::RefCell;
     use std::ffi::c_void;
+    use std::sync::atomic::{AtomicU16, Ordering};
+    use std::sync::{mpsc, Arc};
+    use std::thread::{self, JoinHandle};
 
     use windows::core::{w, Error, HRESULT, PCWSTR};
     use windows::Win32::Foundation::{
-        COLORREF, ERROR_CLASS_ALREADY_EXISTS, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM,
+        COLORREF, ERROR_CLASS_ALREADY_EXISTS, E_FAIL, HINSTANCE, HWND, LPARAM, LRESULT, RECT,
+        WPARAM,
     };
     use windows::Win32::Graphics::Gdi::{
         BeginPaint, CreateFontW, CreateRoundRectRgn, CreateSolidBrush, DeleteObject, DrawTextW,
@@ -17,13 +21,15 @@ mod native {
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::HiDpi::GetDpiForWindow;
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, DestroyWindow, FindWindowExW, FindWindowW, GetClientRect,
-        GetWindow, GetWindowLongPtrW, GetWindowRect, IsWindowVisible, KillTimer, RegisterClassW,
-        SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, CREATESTRUCTW, GWLP_USERDATA,
-        GWL_EXSTYLE, GW_HWNDPREV, HMENU, HWND_TOPMOST, MA_NOACTIVATE, SET_WINDOW_POS_FLAGS,
-        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
-        SW_HIDE, WM_ERASEBKGND, WM_MOUSEACTIVATE, WM_NCCREATE, WM_NCDESTROY, WM_PAINT, WM_TIMER,
-        WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+        CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowExW,
+        FindWindowW, GetClientRect, GetMessageW, GetWindow, GetWindowLongPtrW, GetWindowRect,
+        GetWindowThreadProcessId, IsWindowVisible, KillTimer, PostMessageW, PostQuitMessage,
+        RegisterClassW, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, CREATESTRUCTW,
+        GWLP_USERDATA, GWL_EXSTYLE, GW_HWNDPREV, HMENU, HWND_TOPMOST, MA_NOACTIVATE, MSG,
+        SET_WINDOW_POS_FLAGS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE,
+        SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, WM_APP, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND,
+        WM_MOUSEACTIVATE, WM_NCCREATE, WM_NCDESTROY, WM_PAINT, WM_TIMER, WNDCLASSW,
+        WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
     };
 
     use crate::prayer::PrayerDisplay;
@@ -32,6 +38,8 @@ mod native {
     const HEIGHT: f32 = 36.0;
     const CLASS: PCWSTR = w!("ADQuranPrayerTaskbar");
     const TIMER_ID: usize = 1;
+    const TIMER_MS: u32 = 250;
+    const WM_REFRESH: u32 = WM_APP + 1;
 
     fn window_rect(hwnd: HWND) -> Option<RECT> {
         let mut rect = RECT::default();
@@ -62,7 +70,7 @@ mod native {
         let scale = (unsafe { GetDpiForWindow(bar) }.max(96) as f32) / 96.0;
         let px = |points: f32| (points * scale).round() as i32;
         let width = px(WIDTH);
-        let height = px(HEIGHT);
+        let mut height = px(HEIGHT);
         let offset = px(f32::from(offset.min(260)));
         let gap = px(5.0);
 
@@ -73,9 +81,10 @@ mod native {
         let bottom = rect.bottom.min(screen.bottom);
         let horizontal = rect.right - rect.left >= rect.bottom - rect.top;
         let (x, y) = if horizontal {
-            if bottom - top < height || right - left < width + 2 * gap {
+            if bottom - top < px(24.0) || right - left < width + 2 * gap {
                 return None;
             }
+            height = height.min(bottom - top);
             let tray =
                 unsafe { FindWindowExW(bar, HWND::default(), w!("TrayNotifyWnd"), PCWSTR::null()) }
                     .ok()
@@ -113,9 +122,11 @@ mod native {
         })
     }
 
-    fn taskbar_is_above(widget: HWND, bar: HWND) -> bool {
+    fn taskbar_is_above(widget: HWND, bar: HWND, tile: RECT) -> bool {
+        let mut shell_pid = 0;
+        unsafe { GetWindowThreadProcessId(bar, Some(&mut shell_pid)) };
+        let bar_rect = window_rect(bar);
         let mut window = widget;
-        // Only the topmost band can cover an already-topmost widget.
         for _ in 0..128 {
             let Ok(previous) = (unsafe { GetWindow(window, GW_HWNDPREV) }) else {
                 break;
@@ -123,12 +134,30 @@ mod native {
             if previous == bar {
                 return true;
             }
-            if unsafe { GetWindowLongPtrW(previous, GWL_EXSTYLE) } & WS_EX_TOPMOST.0 as isize == 0 {
-                break;
+            if shell_pid != 0 && unsafe { IsWindowVisible(previous) }.as_bool() {
+                let mut pid = 0;
+                unsafe { GetWindowThreadProcessId(previous, Some(&mut pid)) };
+                // Explorer can paint parts of the taskbar in separate windows. Leave its flyouts alone.
+                if pid == shell_pid
+                    && bar_rect
+                        .zip(window_rect(previous))
+                        .is_some_and(|(bar, rect)| overlaps_taskbar_tile(bar, rect, tile))
+                {
+                    return true;
+                }
             }
             window = previous;
         }
         false
+    }
+
+    fn overlaps_taskbar_tile(bar: RECT, window: RECT, tile: RECT) -> bool {
+        window.top >= bar.top
+            && window.bottom <= bar.bottom
+            && window.left < tile.right
+            && window.right > tile.left
+            && window.top < tile.bottom
+            && window.bottom > tile.top
     }
 
     fn position_flags(same_rect: bool, raise: bool) -> Option<SET_WINDOW_POS_FLAGS> {
@@ -154,45 +183,85 @@ mod native {
 
     struct WindowState {
         display: PrayerDisplay,
-        offset: Cell<u16>,
+        offset: Arc<AtomicU16>,
         text: RefCell<Option<TileText>>,
     }
 
     pub struct PrayerTaskbar {
         hwnd: HWND,
-        state: Box<WindowState>,
+        offset: Arc<AtomicU16>,
+        worker: Option<JoinHandle<()>>,
     }
 
     impl PrayerTaskbar {
         pub fn new(display: PrayerDisplay, offset: u16) -> windows::core::Result<Self> {
-            let state = Box::new(WindowState {
+            let offset = Arc::new(AtomicU16::new(offset));
+            let state = WindowState {
                 display,
-                offset: Cell::new(offset),
+                offset: offset.clone(),
                 text: RefCell::new(None),
-            });
-            let hwnd = create_window(&state)?;
-            let widget = Self { hwnd, state };
-            if unsafe { SetTimer(hwnd, TIMER_ID, 500, None) } == 0 {
-                return Err(Error::from_win32());
-            }
-            refresh_window(hwnd, &widget.state);
-            Ok(widget)
+            };
+            let (ready, initialized) = mpsc::sync_channel(1);
+            let worker = thread::Builder::new()
+                .name("prayer-taskbar".into())
+                .spawn(move || run_window(state, ready))
+                .map_err(|error| Error::new(E_FAIL, error.to_string()))?;
+            let hwnd = match initialized.recv() {
+                Ok(Ok(handle)) => HWND(handle as *mut c_void),
+                result => {
+                    let _ = worker.join();
+                    return Err(result.ok().and_then(Result::err).unwrap_or_else(|| {
+                        Error::new(E_FAIL, "The taskbar window thread ended during startup")
+                    }));
+                }
+            };
+            Ok(Self {
+                hwnd,
+                offset,
+                worker: Some(worker),
+            })
         }
 
         pub fn set_offset(&self, offset: u16) {
-            if self.state.offset.replace(offset) != offset {
-                refresh_window(self.hwnd, &self.state);
+            if self.offset.swap(offset, Ordering::Relaxed) != offset {
+                let _ = unsafe { PostMessageW(self.hwnd, WM_REFRESH, WPARAM(0), LPARAM(0)) };
             }
         }
     }
 
     impl Drop for PrayerTaskbar {
         fn drop(&mut self) {
-            // Synchronous destruction clears GWLP_USERDATA before the boxed state is freed.
-            unsafe {
-                let _ = DestroyWindow(self.hwnd);
+            if let Some(worker) = self.worker.take() {
+                if unsafe { PostMessageW(self.hwnd, WM_CLOSE, WPARAM(0), LPARAM(0)) }.is_ok() {
+                    let _ = worker.join();
+                }
             }
         }
+    }
+
+    fn run_window(state: WindowState, ready: mpsc::SyncSender<windows::core::Result<usize>>) {
+        let hwnd = match create_window(&state) {
+            Ok(hwnd) => hwnd,
+            Err(error) => {
+                let _ = ready.send(Err(error));
+                return;
+            }
+        };
+        if unsafe { SetTimer(hwnd, TIMER_ID, TIMER_MS, None) } == 0 {
+            let error = Error::from_win32();
+            let _ = unsafe { DestroyWindow(hwnd) };
+            let _ = ready.send(Err(error));
+            return;
+        }
+        // HWND is an opaque Win32 handle. All painting and destruction stay on this thread.
+        if ready.send(Ok(hwnd.0 as usize)).is_ok() {
+            refresh_window(hwnd, &state);
+            let mut message = MSG::default();
+            while unsafe { GetMessageW(&mut message, HWND::default(), 0, 0) }.0 > 0 {
+                unsafe { DispatchMessageW(&message) };
+            }
+        }
+        let _ = unsafe { DestroyWindow(hwnd) };
     }
 
     fn create_window(state: &WindowState) -> windows::core::Result<HWND> {
@@ -250,6 +319,14 @@ mod native {
                 refresh_window(hwnd, state);
                 LRESULT(0)
             }
+            WM_REFRESH => {
+                refresh_window(hwnd, state);
+                LRESULT(0)
+            }
+            WM_DESTROY => {
+                unsafe { PostQuitMessage(0) };
+                LRESULT(0)
+            }
             WM_PAINT => {
                 paint_window(hwnd, state);
                 LRESULT(0)
@@ -267,7 +344,7 @@ mod native {
 
     fn refresh_window(hwnd: HWND, state: &WindowState) {
         let visible = unsafe { IsWindowVisible(hwnd) }.as_bool();
-        let Some(Placement { bar, rect }) = placement(state.offset.get()) else {
+        let Some(Placement { bar, rect }) = placement(state.offset.load(Ordering::Relaxed)) else {
             if visible {
                 let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
             }
@@ -275,7 +352,7 @@ mod native {
         };
         let style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) };
         let raise =
-            !visible || style & WS_EX_TOPMOST.0 as isize == 0 || taskbar_is_above(hwnd, bar);
+            !visible || style & WS_EX_TOPMOST.0 as isize == 0 || taskbar_is_above(hwnd, bar, rect);
         let width = rect.right - rect.left;
         let height = rect.bottom - rect.top;
         let current = window_rect(hwnd).unwrap_or_default();
@@ -410,6 +487,44 @@ mod native {
         use windows::Win32::UI::WindowsAndMessaging::GW_OWNER;
 
         #[test]
+        fn detects_shell_surfaces_over_the_tile_without_raising_it_over_flyouts() {
+            let bar = RECT {
+                left: 0,
+                top: 760,
+                right: 1200,
+                bottom: 800,
+            };
+            let tile = RECT {
+                left: 850,
+                top: 762,
+                right: 966,
+                bottom: 798,
+            };
+            let surface = RECT {
+                left: 820,
+                right: 990,
+                ..bar
+            };
+            assert!(overlaps_taskbar_tile(bar, surface, tile));
+            assert!(!overlaps_taskbar_tile(
+                bar,
+                RECT {
+                    left: 970,
+                    ..surface
+                },
+                tile
+            ));
+            assert!(!overlaps_taskbar_tile(
+                bar,
+                RECT {
+                    top: 600,
+                    ..surface
+                },
+                tile
+            ));
+        }
+
+        #[test]
         fn raises_covered_widget_even_when_its_bounds_are_unchanged() {
             let flags = position_flags(true, true).unwrap();
             assert!(flags.contains(SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE));
@@ -421,7 +536,7 @@ mod native {
         fn creates_an_unowned_non_activating_window() {
             let state = WindowState {
                 display: crate::prayer::PrayerManager::new().display(),
-                offset: Cell::new(0),
+                offset: Arc::new(AtomicU16::new(0)),
                 text: RefCell::new(None),
             };
             // Create the native window without its timer so it remains hidden during the test.

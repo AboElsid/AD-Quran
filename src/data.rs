@@ -228,6 +228,8 @@ pub const RECITERS: &[Reciter] = &[
     Reciter { id: 76, name: "علي جابر", riwayah: "حفص عن عاصم - مرتل", server: "https://cdn.mp3quran.net/audio/ali-jaber/r1/", image: "builtin:jaber" },
 ];
 
+pub const SURAH_COVER: &str = "builtin:surah-cover";
+
 pub fn surah_cover(num: usize) -> &'static str {
     match num {
         1 | 36 => "https://thumb.wikimedia.org/wikipedia/commons/thumb/8/89/The_Ka%27ba%2C_Great_Mosque_of_Mecca%2C_Saudi_Arabia_%284%29.jpg/500px-The_Ka%27ba%2C_Great_Mosque_of_Mecca%2C_Saudi_Arabia_%284%29.jpg",
@@ -339,6 +341,19 @@ pub struct BackupBundle {
     pub progress: HashMap<String, f32>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SavedTrack {
+    Surah { rec_id: u32, num: usize },
+    Podcast { pod_id: String, ep_idx: usize, title: String, url: String },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct LastPlayback {
+    pub track: SavedTrack,
+    #[serde(default)]
+    pub duration_secs: u64,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AppSettings {
     pub enhance: bool,
@@ -349,6 +364,8 @@ pub struct AppSettings {
     pub last_rec_idx: usize,
     #[serde(default = "default_surah")]
     pub last_surah: usize,
+    #[serde(default)]
+    pub last_playback: Option<LastPlayback>,
     #[serde(default)]
     pub mono: bool,
     #[serde(default)]
@@ -401,6 +418,7 @@ impl Default for AppSettings {
             discord_rpc: true,
             last_rec_idx: 0,
             last_surah: 18,
+            last_playback: None,
             mono: false,
             eq_enabled: false,
             eq_gains: [0.0; 6],
@@ -710,6 +728,11 @@ pub struct ImageStore {
 }
 
 impl ImageStore {
+    const PHOTO_OPTIONS: TextureOptions = TextureOptions {
+        mipmap_mode: Some(eframe::egui::TextureFilter::Linear),
+        ..TextureOptions::LINEAR
+    };
+
     pub fn new() -> Self {
         let cache_dir = cache_root().join("img_cache");
         let _ = std::fs::create_dir_all(&cache_dir);
@@ -742,6 +765,7 @@ impl ImageStore {
 
 fn builtin_image_bytes(key: &str) -> Option<&'static [u8]> {
     Some(match key {
+        "surah-cover" => include_bytes!("ui/surah-cover.png"),
         "qatami" => include_bytes!("ui/portraits/qatami.jpg"),
         "maher" => include_bytes!("ui/portraits/maher.jpg"),
         "mishary" => include_bytes!("ui/portraits/mishary.jpg"),
@@ -778,14 +802,14 @@ fn builtin_image_bytes(key: &str) -> Option<&'static [u8]> {
         if self.textures.contains_key(url) {
             return self.textures.get(url);
         }
-        // Instant zero-network path for embedded unified portraits
+        // Embedded images can be decoded without a network request.
         if let Some(key) = url.strip_prefix("builtin:") {
             if let Some(bytes) = Self::builtin_image_bytes(key) {
                 if let Ok(dyn_img) = image::load_from_memory(bytes) {
                     let rgba = dyn_img.to_rgba8();
                     let size = [rgba.width() as usize, rgba.height() as usize];
                     let cimg = ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
-                    let tex = ctx.load_texture(url, cimg, TextureOptions::LINEAR);
+                    let tex = ctx.load_texture(url, cimg, Self::PHOTO_OPTIONS);
                     self.textures.insert(url.to_string(), tex);
                     return self.textures.get(url);
                 }
@@ -805,7 +829,7 @@ fn builtin_image_bytes(key: &str) -> Option<&'static [u8]> {
             }
         }
         if let Some(cimg) = ready {
-            let tex = ctx.load_texture(url, cimg, TextureOptions::LINEAR);
+            let tex = ctx.load_texture(url, cimg, Self::PHOTO_OPTIONS);
             self.textures.insert(url.to_string(), tex);
             return self.textures.get(url);
         }

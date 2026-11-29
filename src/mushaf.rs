@@ -224,4 +224,23 @@ mod tests {
         let non_empty_pixels = rgba.chunks_exact(4).filter(|px| px[3] > 20).count();
         assert!(non_empty_pixels > 500, "expected visible rendered glyphs, got {} pixels", non_empty_pixels);
     }
+
+    #[test]
+    fn renders_morning_and_evening_azkar_without_clipping() {
+        use crate::data::{AZKAR_EVENING, AZKAR_MORNING};
+
+        let renderer = MushafRenderer::new();
+        for (width, font_size) in [(240.0, 23.0), (696.0, 28.0)] {
+            for zikr in AZKAR_MORNING.iter().chain(AZKAR_EVENING) {
+                let lines = wrap_mushaf_lines(zikr.text, font_size, width - 12.0);
+                let (rgba, raster_width, _, _) = renderer
+                    .rasterize_lines(&lines, font_size, width, true)
+                    .expect("zikr text should rasterize");
+                assert!(rgba.chunks_exact(4).any(|pixel| pixel[3] > 20));
+                assert!(rgba.chunks_exact(raster_width as usize * 4).all(|row| {
+                    row[3] == 0 && row[row.len() - 1] == 0
+                }), "text reaches the edge at width {width}: {}", zikr.text);
+            }
+        }
+    }
 }
