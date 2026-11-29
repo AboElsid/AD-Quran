@@ -23,13 +23,14 @@ mod native {
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowExW,
         FindWindowW, GetClientRect, GetMessageW, GetWindow, GetWindowLongPtrW, GetWindowRect,
-        GetWindowThreadProcessId, IsWindowVisible, KillTimer, PostMessageW, PostQuitMessage,
-        RegisterClassW, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, CREATESTRUCTW,
-        GWLP_USERDATA, GWL_EXSTYLE, GW_HWNDPREV, HMENU, HWND_TOPMOST, MA_NOACTIVATE, MSG,
-        SET_WINDOW_POS_FLAGS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE,
-        SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, WM_APP, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND,
-        WM_MOUSEACTIVATE, WM_NCCREATE, WM_NCDESTROY, WM_PAINT, WM_TIMER, WNDCLASSW,
-        WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+        GetWindowThreadProcessId, IsWindowVisible, KillTimer, LoadCursorW, PostMessageW,
+        PostQuitMessage, RegisterClassW, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+        CREATESTRUCTW, GWLP_USERDATA, GWL_EXSTYLE, GW_HWNDPREV, HCURSOR, HMENU, HTTRANSPARENT,
+        HWND_TOPMOST, IDC_ARROW, MA_NOACTIVATE, MSG, SET_WINDOW_POS_FLAGS, SWP_NOACTIVATE,
+        SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, WM_APP,
+        WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_MOUSEACTIVATE, WM_NCCREATE, WM_NCDESTROY,
+        WM_NCHITTEST, WM_PAINT, WM_TIMER, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+        WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
     };
 
     use crate::prayer::PrayerDisplay;
@@ -38,7 +39,7 @@ mod native {
     const HEIGHT: f32 = 36.0;
     const CLASS: PCWSTR = w!("ADQuranPrayerTaskbar");
     const TIMER_ID: usize = 1;
-    const TIMER_MS: u32 = 250;
+    const TIMER_MS: u32 = 40;
     const WM_REFRESH: u32 = WM_APP + 1;
 
     fn window_rect(hwnd: HWND) -> Option<RECT> {
@@ -266,9 +267,11 @@ mod native {
 
     fn create_window(state: &WindowState) -> windows::core::Result<HWND> {
         let instance = HINSTANCE(unsafe { GetModuleHandleW(PCWSTR::null()) }?.0);
+        let cursor = unsafe { LoadCursorW(HINSTANCE::default(), IDC_ARROW) }.unwrap_or(HCURSOR::default());
         let class = WNDCLASSW {
             lpfnWndProc: Some(window_proc),
             hInstance: instance,
+            hCursor: cursor,
             lpszClassName: CLASS,
             ..Default::default()
         };
@@ -280,7 +283,7 @@ mod native {
         }
         unsafe {
             CreateWindowExW(
-                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST,
+                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_TRANSPARENT,
                 CLASS,
                 w!("مواقيت الصلاة · AD Quran"),
                 WS_POPUP,
@@ -332,6 +335,7 @@ mod native {
                 LRESULT(0)
             }
             WM_ERASEBKGND => LRESULT(1),
+            WM_NCHITTEST => LRESULT(HTTRANSPARENT as isize),
             WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
             WM_NCDESTROY => unsafe {
                 let _ = KillTimer(hwnd, TIMER_ID);
