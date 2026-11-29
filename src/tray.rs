@@ -1,5 +1,6 @@
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows::core::{w, PCWSTR};
@@ -7,15 +8,16 @@ use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Shell::{
     DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass, Shell_NotifyIconW, NIF_ICON,
-    NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_SETFOCUS, NIM_SETVERSION,
-    NIN_SELECT, NOTIFYICONDATAW, NOTIFYICON_VERSION_4,
+    NIF_INFO, NIF_MESSAGE, NIF_REALTIME, NIF_SHOWTIP, NIF_TIP, NIIF_NOSOUND, NIM_ADD, NIM_DELETE,
+    NIM_MODIFY, NIM_SETFOCUS, NIM_SETVERSION, NIN_BALLOONHIDE, NIN_BALLOONTIMEOUT,
+    NIN_BALLOONUSERCLICK, NIN_SELECT, NOTIFYICONDATAW, NOTIFYICON_VERSION_4,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, DestroyMenu, DestroyWindow, GetCursorPos, IsIconic, LoadIconW,
-    PostMessageW, PostQuitMessage, RegisterWindowMessageW, SetForegroundWindow, ShowWindow,
+    KillTimer, PostMessageW, PostQuitMessage, RegisterWindowMessageW, SetForegroundWindow, SetTimer, ShowWindow,
     TrackPopupMenu, HICON, IDI_APPLICATION, MF_SEPARATOR, MF_STRING, SW_HIDE, SW_RESTORE, SW_SHOW,
     SW_SHOWMINNOACTIVE, TPM_LAYOUTRTL, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP,
-    WM_CONTEXTMENU, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NCDESTROY, WM_NULL, WM_RBUTTONUP,
+    WM_CONTEXTMENU, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NCDESTROY, WM_NULL, WM_RBUTTONUP, WM_TIMER,
 };
 
 const ICON_ID: u32 = 1;
@@ -26,6 +28,7 @@ const EXIT_WINDOW: u32 = WM_APP + 22;
 const NIN_KEYSELECT: u32 = NIN_SELECT | 1;
 const OPEN: usize = 1;
 const EXIT: usize = 2;
+const PRAYER_TIMER: usize = 0xAD51;
 
 pub struct Tray {
     hwnd: HWND,
@@ -39,6 +42,15 @@ struct State {
     registered: Cell<bool>,
     version_4: Cell<bool>,
     exit_requested: Cell<bool>,
+    hidden: Cell<bool>,
+    notice_until: Cell<Option<Instant>>,
+    prayer: RefCell<Option<PrayerNotifications>>,
+}
+
+struct PrayerNotifications {
+    display: crate::prayer::PrayerDisplay,
+    mask: u8,
+    last: String,
 }
 
 impl Tray {
@@ -64,6 +76,9 @@ impl Tray {
             registered: Cell::new(false),
             version_4: Cell::new(false),
             exit_requested: Cell::new(false),
+            hidden: Cell::new(false),
+            notice_until: Cell::new(None),
+            prayer: RefCell::new(None),
         });
         let attached = unsafe {
             SetWindowSubclass(
@@ -93,11 +108,21 @@ impl Tray {
     pub fn is_exiting(&self) -> bool {
         self.state.exit_requested.get()
     }
+
+    pub fn set_prayer_notifications(&self, display: crate::prayer::PrayerDisplay, mask: u8) {
+        let mut prayer = self.state.prayer.borrow_mut();
+        if let Some(prayer) = prayer.as_mut() {
+            prayer.mask = mask;
+        } else if mask != 0 && unsafe { SetTimer(self.hwnd, PRAYER_TIMER, 1000, None) } != 0 {
+            *prayer = Some(PrayerNotifications { display, mask, last: String::new() });
+        }
+    }
 }
 
 impl Drop for Tray {
     fn drop(&mut self) {
         if self.state.attached.replace(false) {
+            let _ = unsafe { KillTimer(self.hwnd, PRAYER_TIMER) };
             self.state.unregister(self.hwnd);
             unsafe {
                 let _ = RemoveWindowSubclass(self.hwnd, Some(window_proc), SUBCLASS_ID);
@@ -146,6 +171,7 @@ impl State {
     }
 
     fn restore(&self, hwnd: HWND) {
+        self.hidden.set(false);
         unsafe {
             let show = if IsIconic(hwnd).as_bool() {
                 SW_RESTORE
@@ -156,6 +182,41 @@ impl State {
             let _ = SetForegroundWindow(hwnd);
         }
         self.unregister(hwnd);
+    }
+
+    fn tick_prayer(&self, hwnd: HWND) {
+        if self.notice_until.get().is_some_and(|until| Instant::now() >= until) {
+            self.finish_notice(hwnd);
+        }
+        let name = {
+            let mut prayer = self.prayer.borrow_mut();
+            let Some(prayer) = prayer.as_mut().filter(|prayer| prayer.mask != 0) else { return };
+            prayer.display.tick();
+            prayer.display.recent_adhan(&mut prayer.last, prayer.mask)
+        };
+        let Some(name) = name else { return };
+        if !self.register(hwnd) {
+            return;
+        }
+        let mut data = self.icon_data(hwnd);
+        data.uFlags = NIF_INFO | NIF_REALTIME;
+        data.dwInfoFlags = NIIF_NOSOUND;
+        for (slot, unit) in data.szInfoTitle.iter_mut().zip("مواقيت الصلاة · AD Quran".encode_utf16()) {
+            *slot = unit;
+        }
+        for (slot, unit) in data.szInfo.iter_mut().zip(format!("حان الآن موعد أذان {name}").encode_utf16()) {
+            *slot = unit;
+        }
+        self.notice_until.set(Some(Instant::now() + Duration::from_secs(30)));
+        if !unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) }.as_bool() {
+            self.finish_notice(hwnd);
+        }
+    }
+
+    fn finish_notice(&self, hwnd: HWND) {
+        if self.notice_until.take().is_some() && !self.hidden.get() {
+            self.unregister(hwnd);
+        }
     }
 }
 
@@ -245,6 +306,7 @@ unsafe extern "system" fn window_proc(
         }
     } else if message == HIDE_WINDOW {
         if state.registered.get() {
+            state.hidden.set(true);
             unsafe {
                 let _ = ShowWindow(hwnd, SW_HIDE);
             }
@@ -257,8 +319,14 @@ unsafe extern "system" fn window_proc(
             PostQuitMessage(0);
         }
         return LRESULT(0);
+    } else if message == WM_TIMER && wparam.0 == PRAYER_TIMER {
+        state.tick_prayer(hwnd);
+        return LRESULT(0);
     } else if message == state.taskbar_created && message != 0 {
-        if state.registered.replace(false) && !state.register(hwnd) {
+        state.registered.set(false);
+        state.notice_until.set(None);
+        if state.hidden.get() && !state.register(hwnd) {
+            state.hidden.set(false);
             // Give the user a taskbar button if Explorer could not restore the tray icon.
             unsafe {
                 let _ = ShowWindow(hwnd, SW_SHOWMINNOACTIVE);
@@ -266,6 +334,18 @@ unsafe extern "system" fn window_proc(
         }
     } else if message == TRAY_EVENT && state.registered.get() {
         let version_4 = state.version_4.get();
+        match lparam.0 as u32 & 0xffff {
+            NIN_BALLOONUSERCLICK => {
+                state.notice_until.set(None);
+                state.restore(hwnd);
+                return LRESULT(0);
+            }
+            NIN_BALLOONHIDE | NIN_BALLOONTIMEOUT => {
+                state.finish_notice(hwnd);
+                return LRESULT(0);
+            }
+            _ => {}
+        }
         match tray_input(lparam, version_4) {
             TrayInput::Open => state.restore(hwnd),
             TrayInput::ContextMenu => {

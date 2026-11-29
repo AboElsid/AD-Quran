@@ -1,6 +1,6 @@
 [package]
 name = "ad-quran"
-version = "2.5.14"
+version = "2.5.15"
 edition = "2021"
 
 [dependencies]
@@ -15,7 +15,7 @@ realfft = "3.5"
 unicode-bidi = "0.3"
 discord-rich-presence = "0.2"
 resvg = "0.44"
-chrono = { version = "0.4", default-features = false, features = ["now", "serde"] }
+chrono = { version = "0.4", default-features = false, features = ["clock", "serde"] }
 chrono-tz = { version = "0.10", features = ["serde"] }
 
 [target.'cfg(windows)'.dependencies]

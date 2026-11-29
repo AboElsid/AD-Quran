@@ -1,6 +1,6 @@
 #[cfg(windows)]
 mod native {
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
     use std::ffi::c_void;
     use std::sync::atomic::{AtomicU16, Ordering};
     use std::sync::{mpsc, Arc};
@@ -12,21 +12,22 @@ mod native {
         WPARAM,
     };
     use windows::Win32::Graphics::Gdi::{
-        BeginPaint, CreateFontW, CreateRoundRectRgn, CreateSolidBrush, DeleteObject, DrawTextW,
-        EndPaint, FillRect, GetMonitorInfoW, InvalidateRect, MonitorFromWindow, SelectObject,
-        SetBkMode, SetTextColor, SetWindowRgn, CLEARTYPE_QUALITY, DEFAULT_CHARSET, DT_CENTER,
-        DT_NOPREFIX, DT_RTLREADING, DT_SINGLELINE, DT_VCENTER, HDC, MONITORINFO,
-        MONITOR_DEFAULTTONEAREST, PAINTSTRUCT, TRANSPARENT,
+        BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW,
+        CreateRoundRectRgn, CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, EndPaint,
+        FillRect, GetMonitorInfoW, InvalidateRect, MonitorFromWindow, SelectObject, SetBkMode,
+        SetTextColor, SetWindowRgn, CLEARTYPE_QUALITY, DEFAULT_CHARSET, DT_CENTER, DT_NOPREFIX,
+        DT_RTLREADING, DT_SINGLELINE, DT_VCENTER, HDC, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+        PAINTSTRUCT, SRCCOPY, TRANSPARENT,
     };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::HiDpi::GetDpiForWindow;
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowExW,
-        FindWindowW, GetClientRect, GetMessageW, GetParent, GetWindow, GetWindowLongPtrW,
+        FindWindowW, GetAncestor, GetClientRect, GetMessageW, GetWindow, GetWindowLongPtrW,
         GetWindowRect, GetWindowThreadProcessId, IsWindowVisible, KillTimer, LoadCursorW,
         PostMessageW, PostQuitMessage, RegisterClassW, SetLayeredWindowAttributes, SetParent,
-        SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, CREATESTRUCTW, GWLP_USERDATA,
-        GWL_EXSTYLE, GW_HWNDPREV, HCURSOR, HMENU, HTTRANSPARENT, HWND_TOP, HWND_TOPMOST,
+        SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, CREATESTRUCTW, GA_PARENT,
+        GWLP_USERDATA, GWL_EXSTYLE, GW_HWNDPREV, HCURSOR, HMENU, HTTRANSPARENT, HWND_TOP, HWND_TOPMOST,
         IDC_ARROW, LWA_ALPHA, MA_NOACTIVATE, MSG, SET_WINDOW_POS_FLAGS, SWP_NOACTIVATE,
         SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, WM_APP,
         WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_MOUSEACTIVATE, WM_NCCREATE, WM_NCDESTROY,
@@ -187,6 +188,7 @@ mod native {
         display: PrayerDisplay,
         offset: Arc<AtomicU16>,
         text: RefCell<Option<TileText>>,
+        misses: Cell<u8>,
     }
 
     pub struct PrayerTaskbar {
@@ -202,6 +204,7 @@ mod native {
                 display,
                 offset: offset.clone(),
                 text: RefCell::new(None),
+                misses: Cell::new(0),
             };
             let (ready, initialized) = mpsc::sync_channel(1);
             let worker = thread::Builder::new()
@@ -357,16 +360,19 @@ mod native {
     fn refresh_window(hwnd: HWND, state: &WindowState) {
         let visible = unsafe { IsWindowVisible(hwnd) }.as_bool();
         let Some(Placement { bar, rect }) = placement(state.offset.load(Ordering::Relaxed)) else {
-            if visible {
+            let misses = state.misses.get().saturating_add(1);
+            state.misses.set(misses);
+            if misses >= 3 && visible {
                 let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
             }
             return;
         };
+        state.misses.set(0);
 
         // Inject into Shell_TrayWnd while keeping WS_POPUP + WS_EX_LAYERED (Awqat-Salaat technique):
         // DWM composites layered popups above Windows 11's XAML taskbar, and SetParent locks Z-order
         // atomically to the taskbar with zero flicker.
-        let mut docked = unsafe { GetParent(hwnd) }.ok() == Some(bar);
+        let mut docked = unsafe { GetAncestor(hwnd, GA_PARENT) } == bar;
         if !docked && unsafe { SetParent(hwnd, bar) }.is_ok() {
             docked = true;
         }
@@ -445,9 +451,23 @@ mod native {
     fn paint_window(hwnd: HWND, state: &WindowState) {
         let mut paint = PAINTSTRUCT::default();
         unsafe {
-            let dc = BeginPaint(hwnd, &mut paint);
+            let paint_dc = BeginPaint(hwnd, &mut paint);
             let mut bounds = RECT::default();
-            if !dc.0.is_null() && GetClientRect(hwnd, &mut bounds).is_ok() {
+            if !paint_dc.0.is_null()
+                && GetClientRect(hwnd, &mut bounds).is_ok()
+                && bounds.right > 0
+                && bounds.bottom > 0
+            {
+                let mem = CreateCompatibleDC(paint_dc);
+                let bitmap = CreateCompatibleBitmap(paint_dc, bounds.right, bounds.bottom);
+                let old_bitmap = if !mem.0.is_null() && !bitmap.0.is_null() {
+                    SelectObject(mem, bitmap)
+                } else {
+                    Default::default()
+                };
+                let buffered = !old_bitmap.0.is_null();
+                let dc = if buffered { mem } else { paint_dc };
+
                 let brush = CreateSolidBrush(COLORREF(0x001e1d1d));
                 FillRect(dc, &bounds, brush);
                 let _ = DeleteObject(brush);
@@ -493,6 +513,16 @@ mod native {
                 if !font.0.is_null() {
                     SelectObject(dc, old_font);
                     let _ = DeleteObject(font);
+                }
+                if buffered {
+                    let _ = BitBlt(paint_dc, 0, 0, bounds.right, bounds.bottom, mem, 0, 0, SRCCOPY);
+                    SelectObject(mem, old_bitmap);
+                }
+                if !bitmap.0.is_null() {
+                    let _ = DeleteObject(bitmap);
+                }
+                if !mem.0.is_null() {
+                    let _ = DeleteDC(mem);
                 }
             }
             let _ = EndPaint(hwnd, &paint);
@@ -573,6 +603,7 @@ mod native {
                 display: crate::prayer::PrayerManager::new().display(),
                 offset: Arc::new(AtomicU16::new(0)),
                 text: RefCell::new(None),
+                misses: Cell::new(0),
             };
             // Create the native window without its timer so it remains hidden during the test.
             let hwnd = create_window(&state).unwrap();

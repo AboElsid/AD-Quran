@@ -1,0 +1,9 @@
+mod library;
+mod favorites;
+mod lyrics;
+mod settings;
+mod privacy;
+mod reading;
+mod khatma;
+mod search;
+mod downloads;
