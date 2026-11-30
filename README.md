@@ -13,11 +13,41 @@
 
 <p align="center">
   <a href="https://github.com/AboElsid/AD-Quran/releases/latest"><strong>Download for Windows</strong></a> ·
-  <a href="#build-from-source">Build from source</a> ·
+  <a href="#العربية" lang="ar">العربية</a> ·
+  <a href="#english">English</a> ·
   <a href="https://github.com/AboElsid/AD-Quran/issues">Give feedback</a>
 </p>
 
 ![AD Quran home screen with featured recitation, daily reading progress, and the audio player](docs/screenshots/home.jpg)
+
+## العربية
+
+<div dir="rtl" lang="ar">
+
+<strong>AD Quran</strong> تطبيق ويندوز بواجهة عربية من اليمين لليسار، معمول بـ<strong>Rust وegui</strong>. تقدر تسمع التلاوات، تقرأ وردك، وتتابع الأذكار ومواقيت الصلاة. شريط التشغيل ثابت أسفل النافذة وأنت بتتنقل بين الأقسام. التطبيق بدون إعلانات ولا يحتاج إلى WebView2.
+
+### التحميل
+
+نزّل ملف التثبيت أو النسخة المحمولة بصيغة ZIP من [صفحة أحدث إصدار](https://github.com/AboElsid/AD-Quran/releases/latest). تقدر تتحقق من الملف باستخدام `SHA256SUMS.txt` المنشور مع الإصدار.
+
+### إيه اللي تقدر تعمله؟
+
+- **التلاوات والتحميلات** — استمع إلى ١١٤ سورة بصوت ٢٠ قارئًا. التلاوات المفضلة بتتحفظ للاستماع بدون إنترنت، وتقدر كمان تنزّل تلاوات وحلقات بشكل منفصل.
+- **المصحف والختمة** — اقرأ من غير تشغيل الصوت، وحدد آية عشان تحفظ مكانك. حدد مدة الختمة، ولو فاتك يوم البرنامج يعيد توزيع المتبقي. تقدر كمان تسجل اللي قرأته من مصحف تاني.
+- **البودكاست والسيرة** — اسمع أو نزّل حلقات الدروس وقصص الصحابة والسيرة النبوية.
+- **الأذكار** — أذكار الصباح والمساء وبعد الصلاة وقبل النوم وأذكار يومية، مع عدّاد تكرار بيحفظ تقدمك.
+- **مواقيت الصلاة** — اختار مدينتك أو استخدم موقع ويندوز. تقدر تعرض الصلاة القادمة بجوار الساعة وتفعّل إشعارات للصلوات اللي تختارها.
+- **المشغّل والبحث** — بحث بيراعي اختلافات الكتابة والأرقام بالعربي، ومؤقت نوم، وتحكم في سرعة التشغيل، وتحسين اختياري للصوت. تقدر تفعّل عرض التلاوة أو الحلقة على Discord من الإعدادات.
+
+### الخصوصية والمساهمة
+
+الإعدادات والتقدم والمفضلة والملفات المحفوظة موجودة على جهازك تحت `%LOCALAPPDATA%\AD-Quran`. التطبيق لا يرسل بيانات تتبّع أو تحليلات. لو اخترت موقع ويندوز، التطبيق يرسل الإحداثيات التقريبية إلى AlAdhan لتحديث مواقيت الصلاة. تقدر تختار مدينة بدلًا من استخدام الموقع.
+
+لو حابب تبني البرنامج من السورس، أو تساهم بتعديل، شوف [خطوات البناء](#build-from-source). وللأسئلة والاقتراحات، استخدم [GitHub Issues](https://github.com/AboElsid/AD-Quran/issues) أو [مجتمع Discord](https://discord.gg/QJC8KWZ6F6).
+
+</div>
+
+## English
 
 The interface is designed for Arabic, from the right-to-left navigation to search that recognizes common spelling and digit variants. The player stays at the bottom as you move between the Mushaf, reciters, and podcasts. The desktop UI uses `egui` through `eframe`, with `rodio` for audio playback and no WebView2 dependency.
 
