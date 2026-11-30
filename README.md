@@ -1,42 +1,69 @@
-# AD Quran
+<p align="center">
+  <img src="quran-logo.svg" width="84" alt="AD Quran logo">
+</p>
 
-Fast, lightweight **100% Native Rust** Quran & Islamic Podcasts desktop player for Windows (`eframe` + `rodio` — zero WebView2, zero ads, ultra-low RAM).
+<h1 align="center">AD Quran · القرآن</h1>
 
-## Features
-- **114 Surahs** with 20 renowned reciters, portraits, and thematic Surah covers.
-- **Islamic Podcasts & Seerah Series** (Mustafa Hosny, Mohamed Hassan, Al-Shaarawy, Hazem Shoman, Ragheb Al-Sergany) with direct MP3 & RSS support.
-- **Offline Favorites:** Liking any Surah automatically caches it locally on your device for instant offline listening.
-- **Downloads:** Save individual recitations and podcast episodes for offline listening, with download status and retry controls.
-- **Arabic Search:** Search Surahs, reciters, podcast series, and episodes with support for Arabic spelling and digit variants.
-- **Mushaf Reader:** Read any Surah without starting audio. Select a verse to save your place and return to it later.
-- **Khatma Planner:** Set a reading duration, follow a daily verse target, and resume in the Mushaf. The plan redistributes unread verses after a missed day and lets you mark a portion read outside the app.
-- **Real-Time Voice Enhancement:** Adaptive noise reduction, vocal EQ, and gentle leveling to clarify recitations and older recordings during playback.
-- **Azkar:** Morning, evening, after-prayer, bedtime, and daily collections with saved tap counters. Complete the morning or evening collection to keep a daily streak.
-- **Prayer Times:** Choose a city or use Windows location. The app saves at least a week of prayer times when the schedule is available, displays the next prayer beside the taskbar clock, and can send Windows notifications for selected prayers while the app is running.
-- **Discord Rich Presence (Optional):** Displays the current Surah/Episode and Reciter on Discord (can be toggled off anytime in Settings).
-- **Keyboard Shortcuts & Sleep Timer:** `Space` (play/pause), `←/→` (±5s), `↑/↓` (volume), `M` (mute), plus playback speed (`1x / 1.25x / 1.5x`).
-- **Built-in Privacy & Security Page:** Full transparency inside Settings about how the app works.
+<p align="center">
+  <strong>Listen, read, and keep up with your daily wird.</strong><br>
+  An ad-free Windows desktop app built in Rust with egui.
+</p>
 
-## Privacy, Security & Transparency
-- **100% Open Source & Zero Telemetry:** AD Quran sends no analytics or tracking data. If you choose Windows location, the app saves approximate coordinates locally and sends them to AlAdhan to update the prayer schedule. Select a city to stop using coordinates for updates.
-- **Network Connections (HTTPS only):** The app only connects to:
-  - `cdn.mp3quran.net` — Quran audio streams
-  - `archive.org` & `anchor.fm` — Islamic podcast feeds & audio
-  - `wikimedia.org` & `mzstatic.com` — Reciter portraits & podcast covers
-  - `api.github.com` — Checking for new official releases
-  - `api.aladhan.com` & `cdn.aladhan.com` — Prayer schedules and Adhan audio
-- **Local Storage Only:** Settings, favorites, reading and Azkar progress, and offline audio/image cache are stored in your local cache folder (`%LOCALAPPDATA%\AD-Quran`).
-- **How Updates Work:** On startup, AD Quran checks the official GitHub Releases page (`AboElsid/AD-Quran`). **No update is ever downloaded or installed automatically** — it only notifies you with an "Update Now" button, and you can always download releases manually from the [Releases](https://github.com/AboElsid/AD-Quran/releases) page and verify their SHA-256 checksums.
+<p align="center" dir="rtl">استمع للقرآن، اقرأ وردك، وتابع الأذكار ومواقيت الصلاة من مكان واحد.</p>
 
-## Build from Source
-Anyone can verify and compile the exact binary from source:
-```bash
+<p align="center">
+  <a href="https://github.com/AboElsid/AD-Quran/releases/latest"><strong>Download for Windows</strong></a> ·
+  <a href="#build-from-source">Build from source</a> ·
+  <a href="https://github.com/AboElsid/AD-Quran/issues">Give feedback</a>
+</p>
+
+![AD Quran home screen with featured recitation, daily reading progress, and the audio player](docs/screenshots/home.jpg)
+
+The interface is designed for Arabic, from the right-to-left navigation to search that recognizes common spelling and digit variants. The player stays at the bottom as you move between the Mushaf, reciters, and podcasts. The desktop UI uses `egui` through `eframe`, with `rodio` for audio playback and no WebView2 dependency.
+
+## Get AD Quran
+
+On the [latest release page](https://github.com/AboElsid/AD-Quran/releases/latest), download the **Windows installer** or the **portable ZIP**. You can verify either download against the published `SHA256SUMS.txt`.
+
+## What you can do
+
+| | |
+| --- | --- |
+| **Listen to the Quran** | Browse all 114 surahs and 20 reciters. Favorite a recitation to cache it for offline listening, or manage individual downloads with status and retry controls. |
+| **Read and follow a khatma** | Open the Mushaf without starting audio and select an ayah to save your place. Set a daily reading goal, let the plan redistribute unread verses after a missed day, and log reading done outside the app. |
+| **Explore podcasts and seerah** | Stream or download episodes from series by Mustafa Hosny, Mohamed Hassan, Al-Shaarawy, Hazem Shoman, and Ragheb Al-Sergany. The catalog supports direct MP3 and RSS sources. |
+| **Keep up with azkar** | Use morning, evening, after-prayer, bedtime, and daily collections with saved repetition counters. Complete the morning or evening collection to keep a daily streak. |
+| **See the next prayer** | Choose a city or use Windows location. Check the next prayer beside the taskbar clock, use cached schedules offline, and get notifications for selected prayers while AD Quran is running. |
+
+**Playback controls** include a sleep timer, `1x` / `1.25x` / `1.5x` speed, and real-time voice enhancement with adaptive noise reduction, vocal EQ, and gentle leveling. Use `Space` to play or pause, `←` / `→` to seek five seconds, `↑` / `↓` for volume, and `M` to mute. Optional Discord Rich Presence can share the current surah or episode and its reciter when enabled.
+
+## A closer look
+
+| Mushaf | Azkar |
+| --- | --- |
+| ![Mushaf reader highlighting the saved ayah](docs/screenshots/mushaf.jpg) | ![Morning azkar with an index, Arabic text, and a repetition counter](docs/screenshots/azkar.jpg) |
+
+## Privacy and updates
+
+- **Local storage.** Settings, favorites, reading and azkar progress, and cached audio and images are stored under `%LOCALAPPDATA%\AD-Quran`. The app sends no analytics or tracking data.
+- **Content services.** The app fetches recitations and ayah timings from MP3Quran, Mushaf text and translations from Al Quran Cloud, prayer schedules and adhan audio from AlAdhan, and podcasts and artwork from their providers.
+- **Location is optional.** If you use Windows location, approximate coordinates are saved locally and sent to AlAdhan to refresh prayer times. Select a city to use city-based updates instead.
+- **Updates are up to you.** The app checks GitHub Releases on startup and lets you choose when to update. See **Privacy & Security** in Settings for details.
+
+## Build from source
+
+With Rust and Cargo installed on Windows, run:
+
+```powershell
 git clone https://github.com/AboElsid/AD-Quran.git
 cd AD-Quran
 cargo build --release
 ```
 
-## Developer & Support
-- **Developer:** DR.AD (AD Studio) — AboElsid
-- **Discord Community & Support:** https://discord.gg/QJC8KWZ6F6
-- **Bug Reports & Suggestions:** [GitHub Issues](https://github.com/AboElsid/AD-Quran/issues)
+The executable is built at `target\release\ad-quran.exe`.
+
+## Contributing and support
+
+Bug reports, feature ideas, and pull requests are welcome. If you report a bug, include your Windows version, AD Quran version, and what you did before it happened. [GitHub Issues](https://github.com/AboElsid/AD-Quran/issues) · [Discord community](https://discord.gg/QJC8KWZ6F6)
+
+Built by **DR.AD (AD Studio)** · **AboElsid**
