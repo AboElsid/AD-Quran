@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use super::{arabic::is_harakah, cache_root, AyahItem, AyahTiming};
 
 fn is_quran_pause_mark(c: char) -> bool {
@@ -39,7 +40,45 @@ pub fn clean_ayah_text(surah_num: usize, ayah_num: usize, raw: &str) -> String {
     out
 }
 
-/// Fetches verified Uthmani Quran text (with full Tashkeel) + Tafsir Muyassar + Sahih International English.
+/// Parses a QuranEnc API v1 surah translation response into a map of `ayah_number -> text`.
+pub fn parse_quranenc_surah(val: &serde_json::Value) -> HashMap<usize, String> {
+    let mut map = HashMap::new();
+    let Some(items) = val.get("result").and_then(|r| r.as_array()) else {
+        return map;
+    };
+    for item in items {
+        let aya = item
+            .get("aya")
+            .and_then(|v| v.as_str().and_then(|s| s.parse::<usize>().ok()).or_else(|| v.as_u64().map(|n| n as usize)))
+            .unwrap_or(0);
+        let text = item
+            .get("translation")
+            .and_then(|t| t.as_str())
+            .unwrap_or("")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        if aya > 0 && !text.is_empty() {
+            map.insert(aya, text);
+        }
+    }
+    map
+}
+
+/// Fetches a surah tafsir or translation from QuranEnc (IslamHouse).
+fn fetch_quranenc_surah(agent: &ureq::Agent, key: &str, num: usize) -> HashMap<usize, String> {
+    let url = format!("https://quranenc.com/api/v1/translation/sura/{}/{}", key, num);
+    let Ok(resp) = agent.get(&url).set("User-Agent", "AD-Quran/2.0").call() else {
+        return HashMap::new();
+    };
+    let Ok(val) = resp.into_json::<serde_json::Value>() else {
+        return HashMap::new();
+    };
+    parse_quranenc_surah(&val)
+}
+
+/// Fetches verified Uthmani Quran text (with full Tashkeel) + Tafsir Muyassar & Sahih International
+/// from QuranEnc (IslamHouse) with Al Quran Cloud fallback.
 pub fn fetch_surah_ayahs(num: usize) -> Vec<AyahItem> {
     let dir = cache_root().join("surah_data");
     let _ = std::fs::create_dir_all(&dir);
@@ -66,27 +105,35 @@ pub fn fetch_surah_ayahs(num: usize) -> Vec<AyahItem> {
     let tafsir_list = editions[1].get("ayahs").and_then(|a| a.as_array());
     let en_list = editions[2].get("ayahs").and_then(|a| a.as_array());
 
+    // Primary Tafsir & English translation from QuranEnc.com (IslamHouse)
+    let qe_tafsir = fetch_quranenc_surah(&agent, "arabic_moyassar", num);
+    let qe_en = fetch_quranenc_surah(&agent, "english_saheeh", num);
+
     let mut out = Vec::with_capacity(ar_list.len());
     for (i, a) in ar_list.iter().enumerate() {
         let number = a.get("numberInSurah").and_then(|n| n.as_u64()).unwrap_or((i + 1) as u64) as usize;
         let raw_text = a.get("text").and_then(|t| t.as_str()).unwrap_or("");
         let text = clean_ayah_text(num, number, raw_text);
-        let tafsir = tafsir_list
-            .and_then(|l| l.get(i))
-            .and_then(|x| x.get("text"))
-            .and_then(|t| t.as_str())
-            .unwrap_or("")
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ");
-        let en = en_list
-            .and_then(|l| l.get(i))
-            .and_then(|x| x.get("text"))
-            .and_then(|t| t.as_str())
-            .unwrap_or("")
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ");
+        let tafsir = qe_tafsir.get(&number).cloned().unwrap_or_else(|| {
+            tafsir_list
+                .and_then(|l| l.get(i))
+                .and_then(|x| x.get("text"))
+                .and_then(|t| t.as_str())
+                .unwrap_or("")
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+        });
+        let en = qe_en.get(&number).cloned().unwrap_or_else(|| {
+            en_list
+                .and_then(|l| l.get(i))
+                .and_then(|x| x.get("text"))
+                .and_then(|t| t.as_str())
+                .unwrap_or("")
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+        });
         out.push(AyahItem { number, text, tafsir, en });
     }
     if !out.is_empty() {

@@ -204,6 +204,20 @@ impl AdQuranApp {
             ui.add_space(16.0);
         }
 
+        if self.lyrics_mode != LyricsMode::AyahOnly {
+            ui.add_space(12.0);
+            let (ar, _) = ui.allocate_exact_size(vec2(avail_w, 28.0), Sense::hover());
+            txt(
+                &ui.painter().clone(),
+                ar.center(),
+                Align2::CENTER_CENTER,
+                "مصدر التفسير والترجمة: موسوعة القرآن الكريم (QuranEnc.com · IslamHouse)",
+                12.5,
+                Color32::from_white_alpha(120),
+                avail_w - 40.0,
+            );
+        }
+
         ui.add_space(120.0);
     }
 }

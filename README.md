@@ -76,7 +76,7 @@ On the [latest release page](https://github.com/AboElsid/AD-Quran/releases/lates
 ## Privacy and updates
 
 - **Local storage.** Settings, favorites, reading and azkar progress, and cached audio and images are stored under `%LOCALAPPDATA%\AD-Quran`. The app sends no analytics or tracking data.
-- **Content services.** The app fetches recitations and ayah timings from MP3Quran, Mushaf text and translations from Al Quran Cloud, prayer schedules and adhan audio from AlAdhan, and podcasts and artwork from their providers.
+- **Content services.** The app fetches recitations and ayah timings from MP3Quran, Mushaf text from Al Quran Cloud, Tafsir Muyassar and English translations from [QuranEnc.com](https://quranenc.com/) ([IslamHouse.com](https://islamhouse.com/)) with Al Quran Cloud fallback, prayer schedules and adhan audio from AlAdhan, and podcasts and artwork from their providers.
 - **Location is optional.** If you use Windows location, approximate coordinates are saved locally and sent to AlAdhan to refresh prayer times. Select a city to use city-based updates instead.
 - **Updates are up to you.** The app checks GitHub Releases on startup and lets you choose when to update. See **Privacy & Security** in Settings for details.
 
