@@ -42,6 +42,7 @@ const FONT_BYTES: &[u8] = include_bytes!("../ui/font.ttf");
 const LOGO_SVG: &[u8] = include_bytes!("../../quran-logo.svg");
 const GEOMETRIC_PATTERN: &[u8] = include_bytes!("../ui/geometric-pattern.png");
 
+#[allow(dead_code)]
 enum Art<'a> {
     Surah(usize, usize),
     Photo(&'a str, &'a str, bool),

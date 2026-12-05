@@ -229,6 +229,7 @@ impl AudioEngine {
     }
 
     /// Jump to a position (0.0..=1.0).
+    #[allow(dead_code)]
     pub fn seek_frac(&mut self, frac: f32) {
         let total = self.total_ms.load(Ordering::Relaxed) as f32 / 1000.0;
         if total <= 0.0 { return; }

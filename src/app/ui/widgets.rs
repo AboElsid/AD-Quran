@@ -129,6 +129,7 @@ pub(in crate::app) fn bar(ui: &mut egui::Ui, rect: Rect, key: &str, frac: f32) -
     out
 }
 
+#[allow(dead_code)]
 pub(in crate::app) fn toggle_row(ui: &mut egui::Ui, title: &str, desc: &str, val: &mut bool) -> bool {
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 82.0), Sense::hover());
     let resp = click(ui, rect, ("toggle", title));

@@ -1,6 +1,7 @@
 use super::*;
 
 impl AudioEngine {
+    #[allow(dead_code)]
     pub fn play_url(&mut self, url: String) {
         self.play_url_at(url, 0.0);
     }

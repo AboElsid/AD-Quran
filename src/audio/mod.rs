@@ -186,6 +186,7 @@ impl AudioEngine {
         }
     }
 
+    #[allow(dead_code)]
     pub fn cycle_speed(&mut self) {
         let next = if self.speed < 1.1 { 1.25 } else if self.speed < 1.4 { 1.5 } else { 1.0 };
         self.set_speed(next);
