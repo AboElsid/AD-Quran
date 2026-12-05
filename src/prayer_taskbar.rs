@@ -8,14 +8,14 @@ mod native {
 
     use windows::core::{w, Error, HRESULT, PCWSTR};
     use windows::Win32::Foundation::{
-        COLORREF, ERROR_CLASS_ALREADY_EXISTS, E_FAIL, HINSTANCE, HWND, LPARAM, LRESULT, RECT,
-        WPARAM,
+        COLORREF, ERROR_CLASS_ALREADY_EXISTS, E_FAIL, HINSTANCE, HWND, LPARAM, LRESULT, POINT,
+        RECT, WPARAM,
     };
     use windows::Win32::Graphics::Gdi::{
         BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW,
         CreateRoundRectRgn, CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, EndPaint,
         FillRect, GetMonitorInfoW, InvalidateRect, MonitorFromWindow, SelectObject, SetBkMode,
-        SetTextColor, SetWindowRgn, CLEARTYPE_QUALITY, DEFAULT_CHARSET, DT_CENTER, DT_NOPREFIX,
+        SetTextColor, SetWindowRgn, ANTIALIASED_QUALITY, DEFAULT_CHARSET, DT_CENTER, DT_NOPREFIX,
         DT_RTLREADING, DT_SINGLELINE, DT_VCENTER, HDC, MONITORINFO, MONITOR_DEFAULTTONEAREST,
         PAINTSTRUCT, SRCCOPY, TRANSPARENT,
     };
@@ -23,26 +23,28 @@ mod native {
     use windows::Win32::UI::HiDpi::GetDpiForWindow;
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowExW,
-        FindWindowW, GetAncestor, GetClientRect, GetMessageW, GetWindow, GetWindowLongPtrW,
-        GetWindowRect, GetWindowThreadProcessId, IsWindowVisible, KillTimer, LoadCursorW,
-        PostMessageW, PostQuitMessage, RegisterClassW, SetLayeredWindowAttributes, SetParent,
-        SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, CREATESTRUCTW, GA_PARENT,
-        GWLP_USERDATA, GWL_EXSTYLE, GW_HWNDPREV, HCURSOR, HMENU, HTTRANSPARENT, HWND_TOP, HWND_TOPMOST,
-        IDC_ARROW, LWA_ALPHA, MA_NOACTIVATE, MSG, SET_WINDOW_POS_FLAGS, SWP_NOACTIVATE,
-        SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, WM_APP,
-        WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_MOUSEACTIVATE, WM_NCCREATE, WM_NCDESTROY,
-        WM_NCHITTEST, WM_PAINT, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-        WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+        FindWindowW, GetAncestor, GetClientRect, GetCursorPos, GetMessageW, GetWindow,
+        GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, IsWindowVisible, KillTimer,
+        LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassW, SetLayeredWindowAttributes,
+        SetParent, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, CREATESTRUCTW,
+        GA_PARENT, GWLP_USERDATA, GWL_EXSTYLE, GW_HWNDPREV, HCURSOR, HMENU, HWND_TOP,
+        HWND_TOPMOST, IDC_ARROW, LWA_ALPHA, LWA_COLORKEY, MA_NOACTIVATE, MSG,
+        SET_WINDOW_POS_FLAGS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE,
+        SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, WM_APP, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND,
+        WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_NCCREATE, WM_NCDESTROY, WM_PAINT, WM_TIMER, WNDCLASSW,
+        WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
     };
 
     use crate::prayer::PrayerDisplay;
 
-    const WIDTH: f32 = 116.0;
-    const HEIGHT: f32 = 36.0;
+    const WIDTH: f32 = 122.0;
+    const HEIGHT: f32 = 38.0;
     const CLASS: PCWSTR = w!("ADQuranPrayerTaskbar");
     const TIMER_ID: usize = 1;
     const TIMER_MS: u32 = 250;
     const WM_REFRESH: u32 = WM_APP + 1;
+    const CHROMA_KEY: COLORREF = COLORREF(0x00010101);
+    const HOVER_BG: COLORREF = COLORREF(0x00333130);
 
     fn window_rect(hwnd: HWND) -> Option<RECT> {
         let mut rect = RECT::default();
@@ -189,6 +191,7 @@ mod native {
         offset: Arc<AtomicU16>,
         text: RefCell<Option<TileText>>,
         misses: Cell<u8>,
+        hovered: Cell<bool>,
     }
 
     pub struct PrayerTaskbar {
@@ -205,6 +208,7 @@ mod native {
                 offset: offset.clone(),
                 text: RefCell::new(None),
                 misses: Cell::new(0),
+                hovered: Cell::new(false),
             };
             let (ready, initialized) = mpsc::sync_channel(1);
             let worker = thread::Builder::new()
@@ -287,10 +291,7 @@ mod native {
         }
         let hwnd = unsafe {
             CreateWindowExW(
-                WS_EX_TOOLWINDOW
-                    | WS_EX_NOACTIVATE
-                    | WS_EX_TRANSPARENT
-                    | WS_EX_LAYERED,
+                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED,
                 CLASS,
                 w!("مواقيت الصلاة · AD Quran"),
                 WS_POPUP,
@@ -305,9 +306,9 @@ mod native {
                 Some((state as *const WindowState).cast::<c_void>()),
             )
         }?;
-        // WS_EX_LAYERED windows start invisible until SetLayeredWindowAttributes is called;
-        // this also enables DWM composition above Windows 11's XAML taskbar when parented to Shell_TrayWnd.
-        let _ = unsafe { SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA) };
+        // True transparent background via LWA_COLORKEY so the Windows 11/10 taskbar acrylic/mica
+        // shines right through behind the text, matching the native system clock.
+        let _ = unsafe { SetLayeredWindowAttributes(hwnd, CHROMA_KEY, 255, LWA_COLORKEY) };
         Ok(hwnd)
     }
 
@@ -330,7 +331,12 @@ mod native {
         match message {
             WM_TIMER if wparam.0 == TIMER_ID => {
                 state.display.tick();
+                update_hover(hwnd, state);
                 refresh_window(hwnd, state);
+                LRESULT(0)
+            }
+            WM_MOUSEMOVE => {
+                update_hover(hwnd, state);
                 LRESULT(0)
             }
             WM_REFRESH => {
@@ -346,7 +352,6 @@ mod native {
                 LRESULT(0)
             }
             WM_ERASEBKGND => LRESULT(1),
-            WM_NCHITTEST => LRESULT(HTTRANSPARENT as isize),
             WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
             WM_NCDESTROY => unsafe {
                 let _ = KillTimer(hwnd, TIMER_ID);
@@ -354,6 +359,25 @@ mod native {
                 DefWindowProcW(hwnd, message, wparam, lparam)
             },
             _ => unsafe { DefWindowProcW(hwnd, message, wparam, lparam) },
+        }
+    }
+
+    fn update_hover(hwnd: HWND, state: &WindowState) {
+        let mut pt = POINT::default();
+        let inside = unsafe { GetCursorPos(&mut pt) }.is_ok()
+            && window_rect(hwnd).is_some_and(|r| {
+                pt.x >= r.left && pt.x < r.right && pt.y >= r.top && pt.y < r.bottom
+            });
+        if state.hovered.get() != inside {
+            state.hovered.set(inside);
+            if inside {
+                let _ = unsafe { SetLayeredWindowAttributes(hwnd, COLORREF(0), 225, LWA_ALPHA) };
+            } else {
+                let _ = unsafe {
+                    SetLayeredWindowAttributes(hwnd, CHROMA_KEY, 255, LWA_COLORKEY)
+                };
+            }
+            let _ = unsafe { InvalidateRect(hwnd, None, false) };
         }
     }
 
@@ -468,7 +492,9 @@ mod native {
                 let buffered = !old_bitmap.0.is_null();
                 let dc = if buffered { mem } else { paint_dc };
 
-                let brush = CreateSolidBrush(COLORREF(0x001e1d1d));
+                let hovered = state.hovered.get();
+                let bg = if hovered { HOVER_BG } else { CHROMA_KEY };
+                let brush = CreateSolidBrush(bg);
                 FillRect(dc, &bounds, brush);
                 let _ = DeleteObject(brush);
                 SetBkMode(dc, TRANSPARENT);
@@ -484,7 +510,7 @@ mod native {
                     DEFAULT_CHARSET.0 as u32,
                     0,
                     0,
-                    CLEARTYPE_QUALITY.0 as u32,
+                    ANTIALIASED_QUALITY.0 as u32,
                     0,
                     w!("Segoe UI"),
                 );
@@ -604,6 +630,7 @@ mod native {
                 offset: Arc::new(AtomicU16::new(0)),
                 text: RefCell::new(None),
                 misses: Cell::new(0),
+                hovered: Cell::new(false),
             };
             // Create the native window without its timer so it remains hidden during the test.
             let hwnd = create_window(&state).unwrap();
